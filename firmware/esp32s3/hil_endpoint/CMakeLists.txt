@@ -57,6 +57,25 @@ set(KEYFERRY_WORKSPACE_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../..")
 set(KEYFERRY_PRIVATE_CONFIG_DIR "${CMAKE_BINARY_DIR}/private-config")
 
 include("${CMAKE_CURRENT_LIST_DIR}/../boards/load_board_profile.cmake")
+if(KEYFERRY_BOARD STREQUAL "x4_classic")
+    set(KEYFERRY_X4_PARTITION_TABLE
+        "${CMAKE_CURRENT_LIST_DIR}/../../x4-classic/partitions-x4c-keyferry.csv"
+        CACHE FILEPATH "X4 Classic partition derivative CSV")
+    if(NOT IS_ABSOLUTE "${KEYFERRY_X4_PARTITION_TABLE}" OR
+       NOT EXISTS "${KEYFERRY_X4_PARTITION_TABLE}" OR
+       IS_DIRECTORY "${KEYFERRY_X4_PARTITION_TABLE}")
+        message(FATAL_ERROR "X4 Classic requires -DKEYFERRY_X4_PARTITION_TABLE=<absolute CSV path>")
+    endif()
+    if(KEYFERRY_POINTER_EXTENDED OR KEYFERRY_FILE_HANDOFF OR KEYFERRY_MSC_SIZE_PROBE OR
+       NOT KEYFERRY_BLE_HID_SPIKE STREQUAL "off")
+        message(FATAL_ERROR "X4 Classic only supports composite USB keyboard and relative mouse")
+    endif()
+    set(KEYFERRY_RESOURCE_ONLY ON)
+    file(TO_CMAKE_PATH "${KEYFERRY_X4_PARTITION_TABLE}" KEYFERRY_X4_PARTITION_PATH)
+    set(KEYFERRY_X4_PARTITION_DEFAULTS "${CMAKE_BINARY_DIR}/x4-partitions.defaults")
+    file(WRITE "${KEYFERRY_X4_PARTITION_DEFAULTS}"
+        "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"${KEYFERRY_X4_PARTITION_PATH}\"\n")
+endif()
 if(KEYFERRY_BOARD_HANDHELD)
     if(KEYFERRY_FILE_HANDOFF OR KEYFERRY_MSC_SIZE_PROBE)
         message(FATAL_ERROR
@@ -130,6 +149,9 @@ endif()
 list(APPEND SDKCONFIG_DEFAULTS
     "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults"
     "${KEYFERRY_BOARD_SDKCONFIG_DEFAULTS}")
+if(KEYFERRY_X4_PARTITION_DEFAULTS)
+    list(APPEND SDKCONFIG_DEFAULTS "${KEYFERRY_X4_PARTITION_DEFAULTS}")
+endif()
 if(KEYFERRY_MSC_SIZE_PROBE)
     list(APPEND SDKCONFIG_DEFAULTS
         "${CMAKE_CURRENT_LIST_DIR}/spikes/sdkconfig.msc-size.defaults")
@@ -177,10 +199,16 @@ if(KEYFERRY_BOARD_HANDHELD)
     idf_build_set_property(DEPENDENCIES_LOCK "${KEYFERRY_BOARD_DIR}/dependencies.lock")
     include("${CMAKE_CURRENT_LIST_DIR}/../cmake/handheld_usb_audio.cmake")
     keyferry_enable_handheld_usb_audio()  # the handheld's Microphone function
+elseif(KEYFERRY_X4_PARTITION_DEFAULTS)
+    set(COMPONENTS main esp_driver_spi espcoredump)
 else()
     idf_build_set_property(MINIMAL_BUILD ON)
 endif()
 project(keyferry_hil_endpoint)
+if(KEYFERRY_X4_PARTITION_DEFAULTS AND
+   NOT CONFIG_PARTITION_TABLE_FILENAME STREQUAL KEYFERRY_X4_PARTITION_PATH)
+    message(FATAL_ERROR "X4 Classic sdkconfig must use the requested partition table")
+endif()
 if(KEYFERRY_BOARD_HANDHELD)
     idf_component_get_property(KEYFERRY_HANDHELD_LIB kf_handheld COMPONENT_LIB)
     target_compile_definitions(${KEYFERRY_HANDHELD_LIB} PRIVATE KEYFERRY_HANDHELD_KEYFERRY=1)

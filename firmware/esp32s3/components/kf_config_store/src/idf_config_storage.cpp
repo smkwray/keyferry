@@ -10,8 +10,6 @@ namespace {
 
 constexpr esp_partition_subtype_t kSlotASubtype =
     static_cast<esp_partition_subtype_t>(0x40);
-constexpr esp_partition_subtype_t kSlotBSubtype =
-    static_cast<esp_partition_subtype_t>(0x41);
 
 bool ValidPartition(const esp_partition_t* partition, esp_partition_subtype_t subtype,
                     const char* label) {
@@ -22,15 +20,16 @@ bool ValidPartition(const esp_partition_t* partition, esp_partition_subtype_t su
 
 }  // namespace
 
-IdfConfigStorage::IdfConfigStorage()
-    : slot_a_(esp_partition_find_first(ESP_PARTITION_TYPE_DATA, kSlotASubtype,
+IdfConfigStorage::IdfConfigStorage(const std::uint8_t slot_b_subtype)
+    : slot_b_subtype_(static_cast<esp_partition_subtype_t>(slot_b_subtype)),
+      slot_a_(esp_partition_find_first(ESP_PARTITION_TYPE_DATA, kSlotASubtype,
                                        "kf_cfg_a")),
-      slot_b_(esp_partition_find_first(ESP_PARTITION_TYPE_DATA, kSlotBSubtype,
+      slot_b_(esp_partition_find_first(ESP_PARTITION_TYPE_DATA, slot_b_subtype_,
                                        "kf_cfg_b")) {}
 
 bool IdfConfigStorage::ready() const {
   return ValidPartition(slot_a_, kSlotASubtype, "kf_cfg_a") &&
-         ValidPartition(slot_b_, kSlotBSubtype, "kf_cfg_b") &&
+         ValidPartition(slot_b_, slot_b_subtype_, "kf_cfg_b") &&
          slot_a_->address != slot_b_->address;
 }
 

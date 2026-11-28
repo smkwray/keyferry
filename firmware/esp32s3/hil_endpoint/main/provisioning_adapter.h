@@ -49,6 +49,7 @@ class ProvisioningAdapter final {
   void ReportCompleted(std::uint8_t instance, std::uint16_t length);
   void ReportFailed(std::uint8_t instance);
   void TransportLost();
+  void Close();
   void Service();
 
  private:
@@ -82,6 +83,7 @@ class ProvisioningAdapter final {
   QueueHandle_t request_queue_{nullptr};
   std::atomic_bool queue_fault_{false};
   std::atomic_bool transport_lost_{false};
+  std::atomic_bool closed_{false};
   std::atomic_bool response_completed_{false};
   std::atomic_bool response_failed_{false};
   std::atomic_bool response_expected_{false};

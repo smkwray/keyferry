@@ -234,6 +234,25 @@ def run_cpp_check(compiler: str) -> None:
                 [ROOT / "firmware/esp32s3/hil_endpoint/test/usb_attachment_test.cpp"],
             ),
             (
+                "x4-policy-test",
+                [
+                    ROOT / "firmware/common/include",
+                    ROOT / "firmware/esp32s3/components/kf_secure_endpoint/include",
+                    ROOT / "firmware/esp32s3/components/kf_hid_core/include",
+                    ROOT / "firmware/esp32s3/components/kf_output_mode/include",
+                    ROOT / "firmware/esp32s3/hil_endpoint/main",
+                ],
+                [
+                    ROOT / "firmware/common/src/frame_codec.cpp",
+                    ROOT / "firmware/common/src/roaming_profile.cpp",
+                    ROOT / "firmware/common/src/gateway_handoff.cpp",
+                    ROOT / "firmware/esp32s3/components/kf_secure_endpoint/src/secure_endpoint.cpp",
+                    ROOT / "firmware/esp32s3/components/kf_hid_core/src/hid_executor.cpp",
+                    ROOT / "firmware/esp32s3/components/kf_output_mode/src/output_mode.cpp",
+                    ROOT / "firmware/esp32s3/hil_endpoint/test/x4_policy_test.cpp",
+                ],
+            ),
+            (
                 "output-mode-test",
                 [
                     ROOT / "firmware/esp32s3/components/kf_output_mode/include",

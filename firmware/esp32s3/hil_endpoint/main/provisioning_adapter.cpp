@@ -40,6 +40,7 @@ void ProvisioningAdapter::SetReport(const std::uint8_t instance,
                                     const hid_report_type_t report_type,
                                     const std::uint8_t* buffer,
                                     const std::uint16_t length) {
+  if (closed_.load(std::memory_order_acquire)) return;
   if (instance != hid_instance_ || report_id != 0 ||
       report_type != HID_REPORT_TYPE_OUTPUT || buffer == nullptr ||
       length != provisioning::kReportBytes || request_queue_ == nullptr) {
@@ -51,6 +52,8 @@ void ProvisioningAdapter::SetReport(const std::uint8_t instance,
   if (xQueueSend(request_queue_, &request, 0) != pdTRUE) {
     queue_fault_.store(true, std::memory_order_release);
   }
+  // A callback that raced the main task's Close() can only discard its report.
+  if (closed_.load(std::memory_order_acquire)) xQueueReset(request_queue_);
 }
 
 void ProvisioningAdapter::ReportCompleted(const std::uint8_t instance,
@@ -72,6 +75,11 @@ void ProvisioningAdapter::ReportFailed(const std::uint8_t instance) {
 
 void ProvisioningAdapter::TransportLost() {
   transport_lost_.store(true, std::memory_order_release);
+}
+
+void ProvisioningAdapter::Close() {
+  if (closed_.exchange(true, std::memory_order_acq_rel)) return;
+  ResetTransport(false);
 }
 
 bool ProvisioningAdapter::IsLocalManagementRequest(const Request& request) {
@@ -246,6 +254,7 @@ void ProvisioningAdapter::ServiceResponse() {
 }
 
 void ProvisioningAdapter::Service() {
+  if (closed_.load(std::memory_order_acquire)) return;
   if (transport_lost_.load(std::memory_order_acquire)) {
     ResetTransport(false);
     return;

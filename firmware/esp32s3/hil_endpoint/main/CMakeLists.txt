@@ -26,6 +26,10 @@ idf_component_register(
 
 # Linked only when the selected board is a handheld (see the project CMakeLists).
 idf_component_optional_requires(PRIVATE kf_handheld)
+if(KEYFERRY_BOARD STREQUAL "x4_classic")
+    target_sources(${COMPONENT_LIB} PRIVATE "x4_board.cpp" "x4_display.cpp")
+    idf_component_optional_requires(PRIVATE esp_driver_spi spi_flash)
+endif()
 
 target_include_directories(${COMPONENT_LIB} BEFORE PRIVATE
     "${KEYFERRY_PRIVATE_CONFIG_DIR}"

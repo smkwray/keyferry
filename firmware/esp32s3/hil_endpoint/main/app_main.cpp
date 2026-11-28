@@ -11,6 +11,9 @@
 #if defined(KEYFERRY_BOARD_HANDHELD)
 #include "keyferry/handheld.h"
 #endif
+#if defined(KEYFERRY_BOARD_EINK)
+#include "x4_board.h"
+#endif
 #include "class/hid/hid_device.h"
 #if defined(KEYFERRY_MSC_SIZE_PROBE) || defined(KEYFERRY_FILE_HANDOFF)
 #include "class/msc/msc_device.h"
@@ -83,6 +86,28 @@ keyferry::hil::UsbAttachmentLatch g_usb_attachment;
 void RequestUsbReportService();
 
 constexpr char kTag[] = "keyferry_hil";
+#if defined(KEYFERRY_BOARD_EINK)
+constexpr bool kX4Classic = true;
+constexpr const char* kStorePartition = keyferry::x4::kNvsLabel;
+static_assert(!keyferry::hil_private::kEnabled, "X4 Classic is a zero-authority build");
+#else
+constexpr bool kX4Classic = false;
+constexpr const char* kStorePartition = "nvs";
+#endif
+
+bool SupportsOutputMode(const keyferry::protocol::OutputMode mode) {
+#if defined(KEYFERRY_BOARD_EINK)
+  return keyferry::x4::AllowsOutputMode(mode);
+#else
+  return keyferry::output_mode::IsSupported(mode);
+#endif
+}
+
+constexpr std::uint32_t kLocalDiagnosticCapabilities = kX4Classic ? 0U :
+    static_cast<std::uint32_t>(
+        keyferry::protocol::Capability::kWifiRejectDiagnosticsV1) |
+    static_cast<std::uint32_t>(
+        keyferry::protocol::Capability::kEndpointRejectDiagnosticsV1);
 #if defined(KEYFERRY_BOARD_RGB_STATUS)
 constexpr auto kButtonGpio = keyferry::board::button_gpio;
 #else
@@ -639,6 +664,9 @@ class HilRuntime final : public keyferry::transport::Delegate,
       return;
     }
     usb_mounted_ = mounted;
+#if defined(KEYFERRY_BOARD_EINK)
+    usb_ever_mounted_ = usb_ever_mounted_ || mounted;
+#endif
 #if defined(KEYFERRY_FILE_HANDOFF)
     if (mounted) file_refresh_in_flight_ = false;
 #endif
@@ -653,6 +681,10 @@ class HilRuntime final : public keyferry::transport::Delegate,
     if (mounted) {
       hid_.on_transport_ready();
     } else {
+#if defined(KEYFERRY_BOARD_EINK)
+      StartX4FaultReleaseLocked();
+      if (handheld_leaving_) x4_release_lost_ = true;
+#endif
       command_.UsbFault();
       hid_.on_transport_lost();
 #if defined(KEYFERRY_FILE_HANDOFF)
@@ -669,6 +701,9 @@ class HilRuntime final : public keyferry::transport::Delegate,
       disarm_waiting_ = false;
       provisioning_active_ = false;
       usb_transfer_in_flight_ = false;
+#if defined(KEYFERRY_BOARD_EINK)
+      x4_draining_transfer_ = false;
+#endif
       usb_transfer_interface_ = keyferry::hid::InputInterface::keyboard;
       usb_transfer_mouse_report_ = {};
       usb_transfer_mouse_token_ = 0;
@@ -810,6 +845,13 @@ class HilRuntime final : public keyferry::transport::Delegate,
     usb_transfer_mouse_token_ = 0;
     usb_transfer_epoch_ = 0;
     usb_transfer_generation_ = 0;
+#if defined(KEYFERRY_BOARD_EINK)
+    if (x4_draining_transfer_) {
+      x4_draining_transfer_ = false;
+      Unlock();
+      return;
+    }
+#endif
     // Neutral evidence advances only after a matching TinyUSB completion callback.
     if (keyboard && keyferry::hid::is_zero(keyboard_report)) {
       command_.UsbReportAccepted(
@@ -853,11 +895,23 @@ class HilRuntime final : public keyferry::transport::Delegate,
     if (!Lock()) {
       return;
     }
+#if defined(KEYFERRY_BOARD_EINK)
+    // A TLS teardown after exit admission closes must leave the fresh USB
+    // neutral barrier owned by the supervisor.
+    if (handheld_leaving_) {
+      Unlock();
+      return;
+    }
+    const bool supervise_release = StartX4FaultReleaseLocked();
+#endif
     command_.EndSession();
 #if defined(KEYFERRY_FILE_HANDOFF)
     ReleaseFileVolumeLocked();
 #endif
     hid_.fault();
+#if defined(KEYFERRY_BOARD_EINK)
+    if (supervise_release) hid_.request_dual_neutral();
+#endif
     ClearResults();
     authenticated_epoch_ = 0;
     peer_input_v1_ = false;
@@ -872,18 +926,16 @@ class HilRuntime final : public keyferry::transport::Delegate,
     Unlock();
   }
 
-#if defined(KEYFERRY_BOARD_HANDHELD)
-  // Handheld exit. Leaving is terminal for this boot: it closes network admission,
-  // refuses provisioning, cable-local maintenance, commits and every restart source, ends the
-  // session, withdraws the RAM volume and starts the keyboard-zero/mouse-zero barrier used before
-  // file publication. Only the shell restarts the device, after HandheldNeutralConfirmed().
-  // Refused (false) while provisioning or maintenance is already under way.
+#if defined(KEYFERRY_BOARD_HANDHELD) || defined(KEYFERRY_BOARD_EINK)
+  // End the session, close admission, cancel work and request fresh keyboard
+  // and mouse neutral reports. The board supervisor owns the ensuing restart.
   bool BeginHandheldLeave() {
     if (!Lock()) {
       return false;
     }
-    if (!handheld_leaving_ &&
-        (provisioning_active_ || local_maintenance_active_ || restart_committed_)) {
+    const bool maintenance_busy =
+        provisioning_active_ || local_maintenance_active_ || restart_committed_;
+    if (kX4Classic ? handheld_leaving_ : !handheld_leaving_ && maintenance_busy) {
       Unlock();
       return false;
     }
@@ -897,10 +949,15 @@ class HilRuntime final : public keyferry::transport::Delegate,
     hid_.request_dual_neutral();
     authenticated_epoch_ = 0;
     session_abort_requested_ = true;
+#if defined(KEYFERRY_BOARD_EINK)
+    BeginX4ReleaseLocked();
+    ClearResults();
+#endif
     Unlock();
     return true;
   }
 
+#if defined(KEYFERRY_BOARD_HANDHELD)
   bool HandheldNeutralConfirmed() {
     if (!Lock()) {
       return false;
@@ -908,6 +965,64 @@ class HilRuntime final : public keyferry::transport::Delegate,
     const bool confirmed = handheld_leaving_ && NeutralConfirmedLocked();
     Unlock();
     return confirmed;
+  }
+#endif
+#endif
+
+#if defined(KEYFERRY_BOARD_EINK)
+  keyferry::x4::ExitState PollX4Exit() {
+    if (!Lock()) return keyferry::x4::ExitState::kUnconfirmed;
+    const bool lost = x4_release_lost_ || !usb_mounted_ ||
+                      x4_exit_attachment_ != g_usb_attachment.Ends() ||
+                      !g_usb_attachment.Admits();
+    auto state = x4_exit_.Poll(MonotonicMilliseconds(), NeutralConfirmedLocked(), lost);
+    if (state == keyferry::x4::ExitState::kConfirmed && x4_fault_releasing_) {
+      // The fault's own attachment confirmed neutral. Future sessions start
+      // disarmed and the interrupted command retains its uncertain result.
+      x4_fault_releasing_ = false;
+      handheld_leaving_ = false;
+      x4_exit_ = {};
+      state = x4_exit_.state();
+    }
+    Unlock();
+    return state;
+  }
+
+  void X4UsbRestoreFailed() {
+    if (!Lock()) return;
+    x4_exit_.UsbRestoreFailed();
+    Unlock();
+  }
+
+  bool TakeX4Screen(const bool transport_allowed, keyferry::x4::DisplayUpdates& updates,
+                    keyferry::x4::Screen* screen) {
+    if (!Lock()) return false;
+    using keyferry::x4::ExitState;
+    using keyferry::x4::Link;
+    const auto exit = x4_exit_.state();
+    const bool uncertain = exit == ExitState::kUnconfirmed || exit == ExitState::kTimeout;
+    const Link link = uncertain || exit == ExitState::kUsbError ? Link::kFault
+                     : !transport_allowed ? Link::kLocked
+                     : authenticated_epoch_ != 0 ? Link::kAuthenticated : Link::kConnecting;
+    const auto result = uncertain ? keyferry::protocol::ResultCode::kUnknown : x4_result_;
+    updates.Publish({link, hid_.armed(), result, keyferry::x4::StoreStatus::kReady, exit});
+    const auto now = MonotonicMilliseconds();
+    const bool typing = !handheld_leaving_ &&
+                        (command_.active() || hid_.armed() || usb_transfer_in_flight_);
+    if (typing) x4_last_input_ms_ = now;
+    // Reserve the panel before releasing the ARM lock. BUSY waits never
+    // hold that lock, so DISARM and USB release keep running.
+    const bool painting = updates.Take(
+        !handheld_leaving_ && now - x4_last_input_ms_ < 250, screen);
+    x4_refresh_in_flight_ = painting;
+    Unlock();
+    return painting;
+  }
+
+  void EndX4Refresh() {
+    if (!Lock()) return;
+    x4_refresh_in_flight_ = false;
+    Unlock();
   }
 #endif
 
@@ -954,6 +1069,9 @@ class HilRuntime final : public keyferry::transport::Delegate,
     }
     const bool armed = !provisioning_active_ && !local_maintenance_active_ &&
                          !handheld_leaving_ && OutputReadyLocked() &&
+#if defined(KEYFERRY_BOARD_EINK)
+                         !x4_refresh_in_flight_ &&
+#endif
 #if defined(KEYFERRY_FILE_HANDOFF)
                          !FileArmBlockedLocked() &&
 #endif
@@ -1002,8 +1120,8 @@ class HilRuntime final : public keyferry::transport::Delegate,
       return false;
     }
     bool handled = false;
-    if (!provisioning_active_ && !local_maintenance_active_ &&
-        epoch == authenticated_epoch_) {
+    if (!provisioning_active_ && !local_maintenance_active_ && !handheld_leaving_ &&
+        epoch != 0 && epoch == authenticated_epoch_) {
       const auto type =
           static_cast<keyferry::protocol::MessageType>(frame.message_type);
       if (type == keyferry::protocol::MessageType::kGetOutputMode) {
@@ -1022,7 +1140,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
         const bool safe = !pending_mode_status_.available &&
                           !pending_bond_reset_status_.available &&
                           !pending_display_orientation_status_.available &&
-                          keyferry::output_mode::IsSupported(requested) &&
+                          SupportsOutputMode(requested) &&
                           !command_.active() && !hid_.armed() &&
                           keyferry::hid::is_zero(hid_.current_report()) &&
                           keyferry::hid::is_zero(hid_.desired_report()) &&
@@ -1039,7 +1157,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
               frame.sequence, requested, true, requested != output_mode_};
         }
       } else if (type == keyferry::protocol::MessageType::kResetBleHidBond) {
-        const bool safe = frame.payload_length == 0 &&
+        const bool safe = !kX4Classic && frame.payload_length == 0 &&
                           !pending_mode_status_.available &&
                           !pending_bond_reset_status_.available &&
                           !pending_display_orientation_status_.available &&
@@ -1061,7 +1179,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
               frame.sequence, status, true, succeeded};
           handled = true;
         }
-      } else if (type ==
+      } else if (!kX4Classic && type ==
                  keyferry::protocol::MessageType::kGetDisplayOrientation) {
         handled = frame.payload_length == 0 &&
                   !pending_mode_status_.available &&
@@ -1071,7 +1189,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
           pending_display_orientation_status_ = {
               frame.sequence, stored_display_orientation_, true, false};
         }
-      } else if (type ==
+      } else if (!kX4Classic && type ==
                  keyferry::protocol::MessageType::kSetDisplayOrientation) {
         const auto requested =
             frame.payload_length == 1
@@ -1099,7 +1217,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
               frame.sequence, requested, true,
               requested != display_orientation_};
         }
-      } else if (type == keyferry::protocol::MessageType::kGetScreenPower) {
+      } else if (!kX4Classic && type == keyferry::protocol::MessageType::kGetScreenPower) {
         handled = frame.payload_length == 0 &&
                   !pending_screen_power_status_.available;
         if (handled) {
@@ -1107,7 +1225,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
               frame.sequence, screen_power_.active(), screen_power_.stored(),
               screen_power_.available(), true};
         }
-      } else if (type == keyferry::protocol::MessageType::kSetScreenPower) {
+      } else if (!kX4Classic && type == keyferry::protocol::MessageType::kSetScreenPower) {
         keyferry::protocol::ScreenPower requested{};
         const bool valid = keyferry::display_orientation::DecodeSetPowerRequest(
             frame.payload, frame.payload_length, &requested);
@@ -1157,7 +1275,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
       return false;
     }
     const bool ready = OutputReadyLocked() && !provisioning_active_ &&
-                       !local_maintenance_active_;
+                       !local_maintenance_active_ && !handheld_leaving_;
     Unlock();
     return ready;
   }
@@ -1166,7 +1284,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
     if (transport_ == nullptr || !Lock()) {
       return false;
     }
-    if (session_abort_requested_) {
+    if (session_abort_requested_ || handheld_leaving_) {
       session_abort_requested_ = false;
       Unlock();
       return false;
@@ -1275,6 +1393,9 @@ class HilRuntime final : public keyferry::transport::Delegate,
                      const std::array<std::uint8_t, 16>& command_id,
                      const keyferry::protocol::ResultCode result) override {
     // CommandExecutor invokes this while the shared safety lock is already held.
+#if defined(KEYFERRY_BOARD_EINK)
+    if (result >= keyferry::protocol::ResultCode::kEmitted) x4_result_ = result;
+#endif
     if (result_count_ == results_.size()) {
       result_overflow_ = true;
       hid_.fault();
@@ -1292,6 +1413,9 @@ class HilRuntime final : public keyferry::transport::Delegate,
       const std::uint32_t sequence,
       const keyferry::command::InputResultEvidence& evidence) override {
     // CommandExecutor invokes this while the shared safety lock is already held.
+#if defined(KEYFERRY_BOARD_EINK)
+    if (evidence.result >= keyferry::protocol::ResultCode::kEmitted) x4_result_ = evidence.result;
+#endif
     if (result_count_ == results_.size()) {
       result_overflow_ = true;
       hid_.fault();
@@ -1506,6 +1630,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
   }
 
   keyferry::protocol::LocalManagementStatus ClearBleBondAndEnroll() override {
+    if (kX4Classic) return keyferry::protocol::LocalManagementStatus::kUnsupported;
     if (HandheldLeaving()) {
       return keyferry::protocol::LocalManagementStatus::kBusy;
     }
@@ -1519,6 +1644,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
   }
 
   keyferry::protocol::LocalManagementStatus CancelEnrollment() override {
+    if (kX4Classic) return keyferry::protocol::LocalManagementStatus::kUnsupported;
     if (HandheldLeaving()) {
       return keyferry::protocol::LocalManagementStatus::kBusy;
     }
@@ -1533,7 +1659,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
       const keyferry::protocol::OutputMode mode,
       bool* restart_required) override {
     if (restart_required == nullptr ||
-        !keyferry::output_mode::IsSupported(mode) || !Lock()) {
+        !SupportsOutputMode(mode) || !Lock()) {
       return keyferry::protocol::LocalManagementStatus::kBadReport;
     }
     if (handheld_leaving_) {
@@ -1569,6 +1695,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
                                      : !local_maintenance_active_;
     const bool safe =
         !handheld_leaving_ &&
+        (!kX4Classic || local_maintenance_authorized) &&
         usb_mounted_ && authenticated_epoch_ == 0 && !command_.active() &&
         maintenance_matches &&
         !hid_.armed() &&
@@ -2129,6 +2256,31 @@ class HilRuntime final : public keyferry::transport::Delegate,
 
   void Unlock() { xSemaphoreGive(lock_); }
 
+#if defined(KEYFERRY_BOARD_EINK)
+  void BeginX4ReleaseLocked() {
+    // Drain a queued transfer from this attachment without treating its
+    // completion as evidence for the newly requested neutral pair.
+    x4_draining_transfer_ = usb_transfer_in_flight_;
+    usb_transfer_epoch_ = 0;
+    x4_exit_attachment_ = g_usb_attachment.Ends();
+    x4_exit_.Begin(MonotonicMilliseconds(), usb_ever_mounted_);
+  }
+
+  bool StartX4FaultReleaseLocked() {
+    if (handheld_leaving_ || !usb_ever_mounted_ ||
+        (!command_.active() && keyferry::hid::is_zero(hid_.current_report()) &&
+         keyferry::hid::is_zero(hid_.current_mouse_report()) &&
+         keyferry::hid::is_zero(usb_transfer_report_) &&
+         keyferry::hid::is_zero(usb_transfer_mouse_report_))) {
+      return false;
+    }
+    handheld_leaving_ = true;
+    x4_fault_releasing_ = true;
+    BeginX4ReleaseLocked();
+    return true;
+  }
+#endif
+
   void ClearResults() {
     results_.fill({});
     result_head_ = 0;
@@ -2147,6 +2299,11 @@ class HilRuntime final : public keyferry::transport::Delegate,
   }
 
   void UsbTransferFailedLocked() {
+#if defined(KEYFERRY_BOARD_EINK)
+    if (handheld_leaving_) x4_release_lost_ = true;
+    const bool supervise_release = StartX4FaultReleaseLocked();
+    x4_draining_transfer_ = false;
+#endif
     usb_transfer_in_flight_ = false;
     usb_transfer_interface_ = keyferry::hid::InputInterface::keyboard;
     usb_transfer_report_ = {};
@@ -2155,6 +2312,9 @@ class HilRuntime final : public keyferry::transport::Delegate,
     usb_transfer_epoch_ = 0;
     usb_transfer_generation_ = 0;
     command_.UsbFault();
+#if defined(KEYFERRY_BOARD_EINK)
+    if (supervise_release) hid_.request_dual_neutral();
+#endif
 #if defined(KEYFERRY_FILE_HANDOFF)
     ReleaseFileVolumeLocked();
     file_negotiated_ = false;
@@ -2379,6 +2539,17 @@ class HilRuntime final : public keyferry::transport::Delegate,
   LocalManagementMetadata local_management_metadata_{};
   bool restart_requested_{false};
   bool handheld_leaving_{false};
+#if defined(KEYFERRY_BOARD_EINK)
+  keyferry::x4::ExitBarrier x4_exit_;
+  keyferry::protocol::ResultCode x4_result_{};
+  std::uint64_t x4_last_input_ms_{};
+  std::uint32_t x4_exit_attachment_{};
+  bool x4_release_lost_{};
+  bool x4_fault_releasing_{};
+  bool x4_draining_transfer_{};
+  bool x4_refresh_in_flight_{};
+  bool usb_ever_mounted_{};
+#endif
   bool restart_committed_{false};
   std::uint64_t restart_not_before_ms_{0};
   bool ble_release_in_flight_{false};
@@ -2433,8 +2604,12 @@ void RequestUsbReportService() {
 }
 
 struct DeviceConfigContext {
+#if defined(KEYFERRY_BOARD_EINK)
+  keyferry::config::IdfConfigStorage storage{keyferry::x4::kRawStoreSubtype};
+#else
   keyferry::config::IdfConfigStorage storage;
-  keyferry::config::IdfRecoveryAnchorStorage anchor_storage;
+#endif
+  keyferry::config::IdfRecoveryAnchorStorage anchor_storage{kStorePartition};
   keyferry::config::IdfRoamingPolicyCrypto roaming_crypto;
   keyferry::runtime_config::OperationalBootContext boot;
 };
@@ -2487,7 +2662,11 @@ keyferry::endpoint::FirmwareIdentity BuildFirmwareIdentity(
   identity.usb_file_set_v2 = file_handoff_ready;
   std::copy_n(description->app_elf_sha256, identity.elf_sha256.size(),
               identity.elf_sha256.begin());
+#if defined(KEYFERRY_BOARD_EINK)
+  return keyferry::x4::UsbIdentity(identity, local_management_ready);
+#else
   return identity;
+#endif
 }
 
 keyferry::runtime_config::BootStatus ResolveBootConfig(
@@ -2874,6 +3053,34 @@ bool ConfigureButton() {
 bool ButtonDown() {
   return gpio_get_level(static_cast<gpio_num_t>(kButtonGpio)) == 0;
 }
+
+#if defined(KEYFERRY_BOARD_EINK)
+[[noreturn]] void HoldX4StartupFault(const keyferry::x4::StoreStatus stores,
+                                     const bool usb_installed = false) {
+  using namespace keyferry::x4;
+  Screen screen{};
+  screen.link = Link::kFault;
+  screen.stores = stores;
+  ESP_LOGE(kTag, "X4 startup inhibited: stores=%u", static_cast<unsigned>(stores));
+  StartDisplay(screen, false);
+  BackButton back;
+  for (;;) {
+    if (back.Update((ReadButtons() & kBackButtonMask) != 0,
+                    keyferry::command::IdfHeldKeyWatchdog::NowMs()) &&
+        screen.exit != ExitState::kUsbError) {
+      // Startup never admitted an attachment or a command.
+      if (!usb_installed || RestoreReaderUsb()) {
+        StopDisplay();
+        esp_restart();
+      }
+      StopDisplay();
+      screen.exit = ExitState::kUsbError;
+      StartDisplay(screen, false);
+    }
+    vTaskDelay(1);
+  }
+}
+#endif
 
 void StatusTask(void* context) {
 #if defined(KEYFERRY_BOARD_RGB_STATUS)
@@ -3327,6 +3534,11 @@ extern "C" void tud_resume_cb() {
 #endif
 
 extern "C" void app_main() {
+#if defined(KEYFERRY_BOARD_EINK)
+  if (!keyferry::x4::InitializePins()) {
+    HoldX4StartupFault(keyferry::x4::StoreStatus::kReady);
+  }
+#endif
 #if defined(KEYFERRY_BOARD_HANDHELD)
   // Home and the handheld-only functions never return; a Keyferry boot continues below.
   keyferry::handheld::RunShellUnlessKeyferry();
@@ -3353,28 +3565,45 @@ extern "C" void app_main() {
   }
 #endif
 #line 1058
+#if defined(KEYFERRY_BOARD_EINK)
+  const auto stores = keyferry::x4::InitializeStores();
+  if (stores != keyferry::x4::StoreStatus::kReady) HoldX4StartupFault(stores);
+  constexpr esp_err_t nvs_result = ESP_OK;
+#else
   const esp_err_t nvs_result = nvs_flash_init();
   if (nvs_result != ESP_OK) {
     ESP_LOGE(kTag, "NVS initialization failed without erase: %ld",
              static_cast<long>(nvs_result));
   }
-  static keyferry::output_mode::IdfStorage output_mode_storage;
+#endif
+  static keyferry::output_mode::IdfStorage output_mode_storage(kStorePartition);
   const auto output_mode_result = keyferry::output_mode::Load(output_mode_storage);
   const auto stored_output_mode = output_mode_result.mode;
   const auto output_mode = keyferry::output_mode::EffectiveBootMode(
-      stored_output_mode, UsbRecoveryRequested(stored_output_mode));
-  static keyferry::display_orientation::IdfStorage display_orientation_storage;
+      stored_output_mode,
+      kX4Classic ? !SupportsOutputMode(stored_output_mode) : UsbRecoveryRequested(stored_output_mode));
+  static keyferry::display_orientation::IdfStorage display_orientation_storage(kStorePartition);
   const auto display_orientation_result =
       keyferry::display_orientation::Load(display_orientation_storage);
   const auto display_orientation = display_orientation_result.orientation;
   const auto screen_power_result =
       keyferry::display_orientation::LoadPower(display_orientation_storage);
+#if defined(KEYFERRY_BOARD_EINK)
+  if (output_mode_result.status == keyferry::output_mode::LoadStatus::kDefaultStorageError ||
+      display_orientation_result.status == keyferry::display_orientation::LoadStatus::kDefaultStorageError ||
+      screen_power_result.status == keyferry::display_orientation::LoadStatus::kDefaultStorageError) {
+    HoldX4StartupFault(keyferry::x4::StoreStatus::kNvsError);
+  }
+#endif
   const auto screen_power = screen_power_result.power;
   static HilRuntime runtime(output_mode, stored_output_mode,
                             output_mode_storage, display_orientation,
                             display_orientation_storage, screen_power);
   if (!runtime.Initialize()) {
     ESP_LOGE(kTag, "safety runtime initialization failed");
+#if defined(KEYFERRY_BOARD_EINK)
+    HoldX4StartupFault(keyferry::x4::StoreStatus::kReady);
+#endif
     return;
   }
 #if defined(KEYFERRY_FILE_HANDOFF)
@@ -3392,7 +3621,7 @@ extern "C" void app_main() {
   const auto boot_status =
       ResolveBootConfig(&config_context, &runtime_config, &selection);
   runtime_config.ble_gateway_allowed =
-      output_mode == keyferry::protocol::OutputMode::kUsbHid;
+      !kX4Classic && output_mode == keyferry::protocol::OutputMode::kUsbHid;
   const bool transport_allowed =
       boot_status == keyferry::runtime_config::BootStatus::kStored ||
       boot_status == keyferry::runtime_config::BootStatus::kRoaming ||
@@ -3464,7 +3693,8 @@ extern "C" void app_main() {
       output_mode == keyferry::protocol::OutputMode::kBleHid
           ? keyferry::hil::kBleControlProvisioningHidInstance
           : keyferry::hil::kProvisioningHidInstance;
-  static keyferry::local_management::IdfReceiptBlobStorage local_receipt_storage;
+  static keyferry::local_management::IdfReceiptBlobStorage
+      local_receipt_storage(kStorePartition);
   static keyferry::local_management::ReceiptJournal local_receipts(
       local_receipt_storage);
   static std::optional<keyferry::local_management::Coordinator>
@@ -3482,15 +3712,19 @@ extern "C" void app_main() {
       local_session.emplace(
           provisioning_device_id, provisioning_key,
           static_cast<std::uint32_t>(
-              keyferry::protocol::Capability::kLocalManagementV1) |
-              static_cast<std::uint32_t>(
-                  keyferry::protocol::Capability::kWifiRejectDiagnosticsV1) |
-              static_cast<std::uint32_t>(
-                  keyferry::protocol::Capability::kEndpointRejectDiagnosticsV1),
+              keyferry::protocol::Capability::kLocalManagementV1) | kLocalDiagnosticCapabilities,
           provisioning_effects, *local_coordinator);
       local_management_ready = true;
     }
   }
+#if defined(KEYFERRY_BOARD_EINK)
+  using BootStatus = keyferry::runtime_config::BootStatus;
+  if (boot_status == BootStatus::kLockedStorageIo || boot_status == BootStatus::kLockedRecoveryIo ||
+      boot_status == BootStatus::kLockedRoamingStorage ||
+      (active_recovery_authority && !local_management_ready)) {
+    HoldX4StartupFault(keyferry::x4::StoreStatus::kNvsError);
+  }
+#endif
 
   const auto firmware_identity =
       BuildFirmwareIdentity(output_mode, local_management_ready,
@@ -3501,10 +3735,7 @@ extern "C" void app_main() {
                 metadata.release.begin());
     metadata.capabilities =
         keyferry::endpoint::FirmwareCapabilityMask(firmware_identity) |
-        static_cast<std::uint32_t>(
-            keyferry::protocol::Capability::kWifiRejectDiagnosticsV1) |
-        static_cast<std::uint32_t>(
-            keyferry::protocol::Capability::kEndpointRejectDiagnosticsV1);
+        kLocalDiagnosticCapabilities;
     metadata.policy_sequence =
         config_context.boot.roaming.anchor.policy_sequence;
     metadata.receipts = &local_receipts;
@@ -3529,6 +3760,9 @@ extern "C" void app_main() {
   if (!provisioning_adapter.Initialize()) {
     runtime.FailClosed(0);
     ESP_LOGE(kTag, "provisioning queue initialization failed");
+#if defined(KEYFERRY_BOARD_EINK)
+    HoldX4StartupFault(keyferry::x4::StoreStatus::kReady);
+#endif
     return;
   }
   g_provisioning = &provisioning_adapter;
@@ -3562,6 +3796,9 @@ extern "C" void app_main() {
   if (tinyusb_driver_install(&usb_config) != ESP_OK) {
     runtime.FailClosed(0);
     ESP_LOGE(kTag, "TinyUSB install failed");
+#if defined(KEYFERRY_BOARD_EINK)
+    HoldX4StartupFault(keyferry::x4::StoreStatus::kReady);
+#endif
     return;
   }
 
@@ -3579,6 +3816,10 @@ extern "C" void app_main() {
     if (transport_task_handle == nullptr) {
       runtime.FailClosed(0);
       ESP_LOGE(kTag, "static transport task creation failed");
+#if defined(KEYFERRY_BOARD_EINK)
+      provisioning_adapter.Close();
+      HoldX4StartupFault(keyferry::x4::StoreStatus::kReady, true);
+#endif
       return;
     }
   }
@@ -3624,6 +3865,22 @@ extern "C" void app_main() {
   handheld_hooks.begin_leave = HandheldBeginLeave;
   handheld_hooks.neutral_confirmed = HandheldNeutralConfirmed;
   keyferry::handheld::StartKeyferryShell(handheld_hooks);
+#endif
+#if defined(KEYFERRY_BOARD_EINK)
+  using namespace keyferry::x4;
+  static StatusTaskContext x4_status{&runtime, transport_allowed};
+  if (!StartDisplay({}, display_orientation == keyferry::protocol::DisplayOrientation::kRotated180,
+                    &x4_status,
+                    [](void* raw_context, DisplayUpdates& updates, Screen* screen) {
+                      auto& context = *static_cast<StatusTaskContext*>(raw_context);
+                      return context.runtime->TakeX4Screen(context.transport_allowed, updates, screen);
+                    },
+                    [](void* raw_context) {
+                      static_cast<StatusTaskContext*>(raw_context)->runtime->EndX4Refresh();
+                    })) {
+    ESP_LOGE(kTag, "X4 display task unavailable");
+  }
+  BackButton back;
 #endif
 
   bool was_mounted = false;
@@ -3711,12 +3968,38 @@ extern "C" void app_main() {
     }
     runtime.Poll();
     runtime.ServiceUsb();
-    if (mounted) {
+#if defined(KEYFERRY_BOARD_EINK)
+    const bool exit_requested = back.Update((ReadButtons() & kBackButtonMask) != 0,
+                                            keyferry::command::IdfHeldKeyWatchdog::NowMs());
+    if ((exit_requested || runtime.CommitRestart()) && runtime.BeginHandheldLeave()) {
+      provisioning_adapter.Close();
+    }
+    const auto exit = runtime.PollX4Exit();
+    if (exit == ExitState::kUnconfirmed || exit == ExitState::kTimeout) {
+      provisioning_adapter.Close();
+    }
+    if (exit == ExitState::kConfirmed || exit == ExitState::kOffline) {
+      if (RestoreReaderUsb()) {
+        StopDisplay();
+        esp_restart();
+      }
+      runtime.X4UsbRestoreFailed();
+      // TinyUSB may already be gone. The display task can report handoff failure.
+      vTaskSuspend(nullptr);
+    }
+#endif
+    if (mounted
+#if defined(KEYFERRY_BOARD_EINK)
+        && exit == ExitState::kIdle
+#endif
+    ) {
       provisioning_adapter.Service();
     }
+#if !defined(KEYFERRY_BOARD_EINK)
     if (runtime.CommitRestart()) {
       esp_restart();
     }
+#endif
     // CONFIG_FREERTOS_HZ is 100, so pdMS_TO_TICKS(1) truncates to zero and
     // starves IDLE0 until the task watchdog resets the device.
     vTaskDelay(1);
