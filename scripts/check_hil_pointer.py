@@ -131,8 +131,8 @@ def check_absolute_only(data):
 
 
 def descriptor(data=None, absolute_only=False):
-    source = SOURCE.read_text()
-    from check_hil_mouse import check_usb_identity
+    from check_hil_mouse import check_usb_identity, hil_usb_sources
+    source = hil_usb_sources()
     check_usb_identity(source)
     if data is None:
         data = source_descriptor(source, absolute_only)
@@ -145,12 +145,12 @@ def descriptor(data=None, absolute_only=False):
         f"constexpr std::uint16_t kInputDeviceRevision = 0x{REVISIONS[absolute_only]:04X};",
         "static_assert(kConfigurationDescriptor[72] == HID_SUBCLASS_NONE);",
         "static_assert(kConfigurationDescriptor[73] == HID_ITF_PROTOCOL_NONE);",
-        "usb_transfer_generation_ != usb_attachment_generation_",
-        "usb_transfer_epoch_ != authenticated_epoch_",
-        "std::memcmp(report_bytes, expected_report, expected_length)",
+        "usb_transfer_.Complete(",
+        "generation != current_generation || epoch != current_epoch",
+        "std::memcmp(bytes, expected, length)",
         "usb_transfer_pointer_bytes_.data()",
         "keyferry::hid::SerializePointerReport(report, &usb_transfer_pointer_bytes_)",
-        "!usb_mounted_ || usb_transfer_in_flight_ || !hid_.report_needed()",
+        "!usb_mounted_ || usb_transfer_.pending || !hid_.report_needed()",
         "identity.pointer_extended_v1 =",
         "hid_.enable_absolute_pointer()" if absolute_only else "hid_.enable_extended_pointer()",
         "wire.data() + 1",

@@ -107,7 +107,7 @@ class ExecutorState final {
     void on_transport_lost() noexcept;
     void disarm() noexcept;
     // Starts an explicit keyboard-zero then mouse-zero evidence barrier without arming input.
-    void request_dual_neutral() noexcept;
+    void request_dual_neutral(bool discard_pending_zero = false) noexcept;
     void fault() noexcept;
     // The independent held-key watchdog uses this stronger fail-closed transition. Logical current
     // state becomes zero immediately, but rearming stays blocked until USB accepts the pending zero.

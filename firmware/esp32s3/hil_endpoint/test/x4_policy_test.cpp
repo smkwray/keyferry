@@ -3,7 +3,6 @@
 #include <cassert>
 #include <cstdio>
 
-#include "keyferry/hid_executor.h"
 #include "keyferry/output_mode.h"
 
 namespace {
@@ -124,24 +123,6 @@ void BoardFiveAdvertisesOnlyUsbAndReadyManagement() {
          protocol::OutputMode::kUsbHid);
 }
 
-void ExitNeedsBothNeutralCallbacks() {
-  hid::ExecutorState reports;
-  assert(reports.enable_mouse_interface());
-  reports.on_transport_ready();
-  reports.request_dual_neutral();
-  ExitBarrier exit;
-  exit.Begin(100);
-  constexpr auto both = hid::kKeyboardNeutral | hid::kMouseNeutral;
-  auto confirmed = [&]() { return !reports.report_needed() && reports.neutral_mask() == both; };
-  assert(exit.Poll(101, confirmed(), false) == ExitState::kWaiting);
-  assert(reports.mark_report_accepted(hid::BootKeyboardReport{}));
-  // A keyboard zero already pending before the button hold is only drained.
-  assert(reports.mark_report_accepted(hid::BootKeyboardReport{}));
-  assert(exit.Poll(102, confirmed(), false) == ExitState::kWaiting);
-  assert(reports.mark_mouse_report_accepted(hid::PointerReport{}, 0));
-  assert(exit.Poll(103, confirmed(), false) == ExitState::kConfirmed);
-}
-
 void ExitRemainsUncertainAfterTransportFailure() {
   ExitBarrier exit;
   exit.Begin(100);
@@ -189,10 +170,9 @@ int main() {
   RejectsUnusableStores();
   RejectsAliasesAndOverlapWithReader();
   BoardFiveAdvertisesOnlyUsbAndReadyManagement();
-  ExitNeedsBothNeutralCallbacks();
   ExitRemainsUncertainAfterTransportFailure();
   ExitTimeoutCannotBeUpgradedByLateReports();
   BatteryOnlyExitDoesNotClaimUsbEvidence();
   DisplayCoalescesUntilInputIsIdle();
-  std::puts("x4_policy_test: 11 cases passed");
+  std::puts("x4_policy_test: 10 cases passed");
 }

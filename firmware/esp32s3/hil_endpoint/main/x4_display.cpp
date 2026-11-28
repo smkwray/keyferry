@@ -39,11 +39,30 @@ EXT_RAM_BSS_ATTR std::array<std::uint8_t, kRow * height> frame;
 DMA_ATTR std::array<std::uint8_t, 12 * kRow> spi_buffer;
 std::atomic_bool stop_requested{};
 std::atomic_bool stopped{true};
+std::atomic_bool quiesced{true};
+DisplayHealth health;
+// If completion times out, the descriptor and DMA buffer remain owned by
+// the peripheral until reset. Never reuse them or free a live transaction.
+spi_transaction_t transaction;
 
 enum class Controller { kSsd1677, kUc8179, kUc8279 };
 
 void Delay(const int milliseconds) {
   vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(milliseconds)));
+}
+
+std::uint32_t NowMs() {
+  return static_cast<std::uint32_t>(esp_timer_get_time() / 1000);
+}
+
+bool IsolatePanel() {
+  // CS and RESET are GPIO-controlled independently of the SPI peripheral.
+  const bool deselected = gpio_set_level(kCs, 1) == ESP_OK;
+  const bool reset = gpio_set_level(kReset, 0) == ESP_OK;
+  gpio_config_t pins{};
+  pins.pin_bit_mask = (1ULL << kCs) | (1ULL << kReset);
+  pins.mode = GPIO_MODE_OUTPUT;
+  return gpio_config(&pins) == ESP_OK && deselected && reset;
 }
 
 bool ConfigurePanelPins() {
@@ -143,8 +162,7 @@ class Panel {
     device.queue_size = 1;
     if (spi_bus_add_device(kSpi, &device, &device_) != ESP_OK) return false;
     if (IsSsd()) {
-      Send(0x12);
-      return WaitIdle(1000) && Send(0x18, {0x80}) &&
+      return Send(0x12) && WaitIdle(1000) && Send(0x18, {0x80}) &&
              Send(0x0C, {0xAE, 0xC7, 0xC3, 0xC0, 0x80}) &&
              Send(0x01, {0xDF, 0x01, 0x02}) && Send(0x3C, {0x80});
     }
@@ -160,15 +178,17 @@ class Panel {
     return IsSsd() ? PaintSsd(partial, top, bottom) : PaintUc(partial, top, bottom);
   }
 
-  void Stop() {
-    if (device_ != nullptr) spi_bus_remove_device(device_);
-    if (bus_ready_) spi_bus_free(kSpi);
+  bool Stop() {
+    if (outstanding_) {
+      // Leave the board inhibited when SPI ownership can't be established.
+      IsolatePanel();
+      return false;
+    }
+    const bool removed = device_ == nullptr || spi_bus_remove_device(device_) == ESP_OK;
+    const bool released = !bus_ready_ || (removed && spi_bus_free(kSpi) == ESP_OK);
     // Assert reset even on a BUSY timeout. Keep the board rail asserted for
     // the next app, with the serial bus deselected and electrically idle.
-    ConfigurePanelPins();
-    gpio_set_level(kReset, 0);
-    gpio_set_level(kData, 0);
-    gpio_set_level(kDc, 0);
+    return IsolatePanel() && released;
   }
 
  private:
@@ -197,7 +217,7 @@ class Panel {
   }
 
   bool Transmit(const std::uint8_t* data, const std::size_t count) {
-    spi_transaction_t transaction{};
+    transaction = {};
     transaction.length = count * 8;
     if (count <= sizeof(transaction.tx_data)) {
       transaction.flags = SPI_TRANS_USE_TXDATA;
@@ -205,7 +225,14 @@ class Panel {
     } else {
       transaction.tx_buffer = data;
     }
-    return spi_device_polling_transmit(device_, &transaction) == ESP_OK;
+    const auto timeout = std::max<TickType_t>(1, pdMS_TO_TICKS(50));
+    if (spi_device_queue_trans(device_, &transaction, timeout) != ESP_OK) return false;
+    outstanding_ = true;
+    spi_transaction_t* completed = nullptr;
+    if (spi_device_get_trans_result(device_, &completed, timeout) != ESP_OK ||
+        completed != &transaction) return false;
+    outstanding_ = false;
+    return true;
   }
 
   bool Send(const std::uint8_t command, std::initializer_list<std::uint8_t> data = {}) {
@@ -311,6 +338,7 @@ class Panel {
   Controller controller_{};
   spi_device_handle_t device_{};
   bool bus_ready_{};
+  bool outstanding_{};
 };
 
 const char* LinkText(Link link) {
@@ -338,10 +366,11 @@ const char* ExitText(const Screen& screen) {
   switch (screen.exit) {
     case ExitState::kWaiting: return "RELEASING USB INPUT";
     case ExitState::kConfirmed:
-    case ExitState::kOffline: return "RETURNING TO READER";
+    case ExitState::kOffline: return "USB INPUT SAFE";
     case ExitState::kUnconfirmed:
     case ExitState::kTimeout: return "UNPLUG USB - RELEASE UNCERTAIN";
     case ExitState::kUsbError: return "USB HANDOFF FAILED - RESET";
+    case ExitState::kPanelError: return "DISPLAY HANDOFF FAILED - RESET";
     default: return "HOLD BACK TO RETURN TO READER";
   }
 }
@@ -394,6 +423,7 @@ void DisplayTask(void* raw_context) {
   const auto& context = *static_cast<const DisplayContext*>(raw_context);
   Panel panel;
   bool ready = panel.Initialize();
+  if (!ready && !stop_requested.load()) health.Fail();
   bool partial = false;
   DisplayUpdates updates;
   updates.Publish(context.initial);
@@ -403,6 +433,7 @@ void DisplayTask(void* raw_context) {
                            ? context.take(context.hooks_context, updates, &screen)
                            : updates.Take(false, &screen);
     if (paint) {
+      health.BeginPaint(NowMs());
       frame.fill(0xFF);
       Draw(36, 32, 7, "Keyferry", context.rotated);
       Draw(36, 115, 3, "LINK:", context.rotated);
@@ -413,14 +444,17 @@ void DisplayTask(void* raw_context) {
       Draw(270, 193, 3, ResultText(screen.result), context.rotated);
       Draw(36, 232, 3, StoreText(screen.stores), context.rotated);
       Draw(36, 271, 3, ExitText(screen), context.rotated);
+      Draw(36, 365, 3, "IF DISPLAY STALLS OR INPUT STICKS", context.rotated);
+      Draw(36, 399, 3, "UNPLUG USB", context.rotated);
       ready = panel.Paint(partial, context.rotated);
+      health.EndPaint(ready);
       partial = true;
       if (context.end != nullptr) context.end(context.hooks_context);
     }
     Delay(50);
   }
   if (!ready && !stop_requested.load()) ESP_LOGE(kTag, "panel unavailable");
-  panel.Stop();
+  quiesced.store(panel.Stop());
   stopped.store(true);
   vTaskDelete(nullptr);
 }
@@ -432,16 +466,29 @@ bool StartDisplay(Screen initial, bool rotated, void* context, TakeScreen take, 
   configuration = {initial, rotated, context, take, end};
   stop_requested.store(false);
   stopped.store(false);
-  if (xTaskCreate(DisplayTask, "kf-x4-display", 4096, &configuration, 1, nullptr) == pdPASS) {
+  quiesced.store(false);
+  if (health.Start(NowMs(), [] {
+        return xTaskCreate(DisplayTask, "kf-x4-display", 4096, &configuration, 1, nullptr) ==
+               pdPASS;
+      })) {
     return true;
   }
+  quiesced.store(true);
   stopped.store(true);
   return false;
 }
 
-void StopDisplay() {
+bool DisplayReady() { return health.Ready(); }
+bool DisplayFailed() { return health.Failed(NowMs()); }
+
+bool StopDisplay() {
   stop_requested.store(true);
-  while (!stopped.load()) Delay(10);
+  if (!DisplayHealth::WaitForStop(NowMs, [] { Delay(10); },
+                                  [] { return stopped.load(); })) {
+    IsolatePanel();
+    return false;
+  }
+  return quiesced.load();
 }
 
 }  // namespace keyferry::x4

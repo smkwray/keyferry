@@ -321,7 +321,7 @@ void ExecutorState::disarm() noexcept {
     request_release();
 }
 
-void ExecutorState::request_dual_neutral() noexcept {
+void ExecutorState::request_dual_neutral(const bool discard_pending_zero) noexcept {
     neutral_mask_ = 0;
     neutral_evidence_required_ = true;
     armed_ = false;
@@ -330,7 +330,7 @@ void ExecutorState::request_dual_neutral() noexcept {
         report_pending_ && desired_interface_ == InputInterface::keyboard && is_zero(desired_);
     const bool pending_mouse_zero = report_pending_ && desired_interface_ == InputInterface::mouse &&
                                     !pending_mouse_movement_ && is_zero(desired_mouse_);
-    if (pending_keyboard_zero || pending_mouse_zero) {
+    if (!discard_pending_zero && (pending_keyboard_zero || pending_mouse_zero)) {
         // A zero report can already be inside TinyUSB while its completion callback is pending.
         // Preserve that exact expected report, then start a fresh keyboard-zero/mouse-zero barrier
         // after the callback. Overwriting it here would make the valid callback look stale and

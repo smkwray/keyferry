@@ -10,12 +10,14 @@ bool InitializePins();
 std::uint8_t ReadButtons();
 StoreStatus InitializeStores();
 std::optional<std::uint8_t> ReadFactoryScreenType();
-bool RestoreReaderUsb();
+bool RestoreReaderUsb(UsbHandoff& handoff);
 
 using TakeScreen = bool (*)(void*, DisplayUpdates&, Screen*);
 using EndRefresh = void (*)(void*);
 bool StartDisplay(Screen initial, bool rotated, void* context = nullptr,
                   TakeScreen take = nullptr, EndRefresh end = nullptr);
-void StopDisplay();
+bool DisplayReady();
+bool DisplayFailed();
+bool StopDisplay();
 
 }  // namespace keyferry::x4

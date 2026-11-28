@@ -323,16 +323,12 @@ def source_checks() -> None:
             "KEYFERRY_HIL_PRIVATE_CONFIG",
             "class HilRuntime",
             "CommandExecutor command_",
-            "HeldKeyDeadlineFired",
             "tud_hid_report",
             "tud_hid_report_complete_cb",
             "tud_hid_report_failed_cb",
             "TUD_HID_INOUT_DESCRIPTOR",
             "TUD_HID_REPORT_DESC_GENERIC_INOUT",
-            "tud_hid_n_report",
             "kProvisioningHidInstance",
-            "usb_transfer_in_flight_",
-            "DisarmComplete",
             "MessageType::kCommandResult",
             "->Run()",
             "nvs_flash_init()",
@@ -360,6 +356,10 @@ def source_checks() -> None:
             "kBleControlDeviceDescriptor",
             "ble_control_usb ? kBleControlConfigurationDescriptor",
         ),
+    )
+    require_tokens(
+        PROJECT / "main" / "hil_usb_runtime.inc",
+        ("HeldKeyDeadlineFired", "tud_hid_n_report", "usb_transfer_.pending", "DisarmComplete"),
     )
     ble_hid_source = ROOT / (
         "firmware/esp32s3/components/kf_ble_hid/src/"

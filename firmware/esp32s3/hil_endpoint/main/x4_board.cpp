@@ -164,16 +164,22 @@ std::optional<std::uint8_t> ReadFactoryScreenType() {
   return value;
 }
 
-bool RestoreReaderUsb() {
-  tud_disconnect();
-  vTaskDelay(pdMS_TO_TICKS(50));
-  if (tinyusb_driver_uninstall() != ESP_OK) return false;
-  usb_phy_config_t configuration{};
-  configuration.controller = USB_PHY_CTRL_SERIAL_JTAG;
-  configuration.target = USB_PHY_TARGET_INT;
-  usb_phy_handle_t reader_phy = nullptr;
-  // The Serial/JTAG controller retains the PHY until the software reset.
-  return usb_new_phy(&configuration, &reader_phy) == ESP_OK;
+bool RestoreReaderUsb(UsbHandoff& handoff) {
+  return handoff.Restore(
+      [] {
+        if (!tud_disconnect()) return false;
+        vTaskDelay(pdMS_TO_TICKS(50));
+        return true;
+      },
+      [] { return tinyusb_driver_uninstall() == ESP_OK; },
+      [] {
+        usb_phy_config_t configuration{};
+        configuration.controller = USB_PHY_CTRL_SERIAL_JTAG;
+        configuration.target = USB_PHY_TARGET_INT;
+        usb_phy_handle_t reader_phy = nullptr;
+        // The Serial/JTAG controller retains the PHY until the software reset.
+        return usb_new_phy(&configuration, &reader_phy) == ESP_OK;
+      });
 }
 
 }  // namespace keyferry::x4

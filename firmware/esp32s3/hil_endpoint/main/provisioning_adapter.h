@@ -11,13 +11,9 @@
 #include "keyferry/local_management.h"
 #include "keyferry/local_management_coordinator.h"
 #include "keyferry/provisioning.h"
+#include "usb_attachment.h"
 
 namespace keyferry::hil {
-
-constexpr std::uint8_t kKeyboardHidInstance = 0;
-constexpr std::uint8_t kProvisioningHidInstance = 1;
-constexpr std::uint8_t kMouseHidInstance = 2;
-constexpr std::uint8_t kBleControlProvisioningHidInstance = 0;
 
 class ProvisioningPolicy {
  public:

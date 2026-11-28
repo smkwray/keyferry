@@ -88,9 +88,9 @@ def main() -> None:
     adapter_source = (
         ROOT / "firmware/esp32s3/hil_endpoint/main/provisioning_adapter.cpp"
     ).read_text(encoding="utf-8")
-    app_main = (
-        ROOT / "firmware/esp32s3/hil_endpoint/main/app_main.cpp"
-    ).read_text(encoding="utf-8")
+    hil_main = ROOT / "firmware/esp32s3/hil_endpoint/main"
+    app_main = "\n".join((hil_main / name).read_text(encoding="utf-8")
+                         for name in ("app_main.cpp", "hil_usb_runtime.inc"))
     secure_header = (
         ROOT
         / "firmware/esp32s3/components/kf_secure_endpoint/include/keyferry/secure_endpoint.h"

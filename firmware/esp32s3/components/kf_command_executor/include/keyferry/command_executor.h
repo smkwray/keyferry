@@ -64,6 +64,7 @@ class CommandExecutor final {
 
     // Called by an independently scheduled monotonic deadline source, never by Poll().
     void HeldKeyDeadlineFired(std::uint64_t token, std::uint64_t now_ms);
+    [[nodiscard]] bool TakeHeldKeyWatchdogFault() noexcept;
 
     [[nodiscard]] bool active() const noexcept;
     [[nodiscard]] std::uint64_t epoch() const noexcept;
@@ -150,6 +151,7 @@ class CommandExecutor final {
     Phase phase_{Phase::kIdle};
     std::uint64_t wait_deadline_ms_{0};
     bool held_key_watchdog_armed_{false};
+    bool held_key_watchdog_fault_{false};
     std::uint64_t watchdog_token_{0};
     std::uint64_t held_key_deadline_ms_{0};
 };

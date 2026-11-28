@@ -9,7 +9,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "firmware/esp32s3/hil_endpoint/main/app_main.cpp"
-ADAPTER = ROOT / "firmware/esp32s3/hil_endpoint/main/provisioning_adapter.h"
 DEFAULTS = ROOT / "firmware/esp32s3/hil_endpoint/sdkconfig.defaults"
 SECURE_HEADER = ROOT / "firmware/esp32s3/components/kf_secure_endpoint/include/keyferry/secure_endpoint.h"
 SECURE_SOURCE = ROOT / "firmware/esp32s3/components/kf_secure_endpoint/src/secure_endpoint.cpp"
@@ -79,10 +78,15 @@ def require(text: str, tokens: tuple[str, ...], surface: str) -> None:
             fail(f"{surface} is missing {token!r}")
 
 
+def hil_usb_sources() -> str:
+    return "\n".join(APP.with_name(name).read_text(encoding="utf-8")
+                     for name in (APP.name, "hil_usb_runtime.inc", "usb_attachment.h"))
+
+
 def main() -> int:
-    app = APP.read_text(encoding="utf-8")
+    app = hil_usb_sources()
     check_usb_identity(app)
-    adapter = ADAPTER.read_text(encoding="utf-8")
+    adapter = APP.with_name("usb_attachment.h").read_text(encoding="utf-8")
     defaults = DEFAULTS.read_text(encoding="utf-8")
     secure_header = SECURE_HEADER.read_text(encoding="utf-8")
     secure_source = SECURE_SOURCE.read_text(encoding="utf-8")
@@ -184,9 +188,9 @@ def main() -> int:
             "hid_.desired_mouse_logical_token()",
             "tud_hid_n_ready(instance)",
             "tud_hid_n_report(instance, 0, &report, sizeof(report))",
-            "usb_transfer_generation_ != usb_attachment_generation_",
-            "usb_transfer_epoch_ != authenticated_epoch_",
-            "std::memcmp(report_bytes, expected_report, expected_length)",
+            "usb_transfer_.Complete(",
+            "generation != current_generation || epoch != current_epoch",
+            "std::memcmp(bytes, expected, length)",
             "command_.UsbMouseReportAccepted(",
             "hid_.pointer_snapshot(absolute)",
             "identity.mouse_relative_v1 =",

@@ -595,18 +595,13 @@ void CommandExecutor::HeldKeyDeadlineFired(const std::uint64_t token,
         }
         return;
     }
-    held_key_watchdog_armed_ = false;
-    hid_.watchdog_release();
-    command_arm_available_ = false;
-    if (active_) {
-        terminal_pending_ = true;
-        terminal_result_ = input_active_ ? protocol::ResultCode::kAborted
-                                         : (started_ ? protocol::ResultCode::kUnknown
-                                                     : protocol::ResultCode::kAborted);
-        terminal_reason_ =
-            input_active_ ? protocol::ErrorCode::kWatchdog : kNoInputError;
-        phase_ = Phase::kTerminalRelease;
-    }
+    WatchdogFailure();
+}
+
+bool CommandExecutor::TakeHeldKeyWatchdogFault() noexcept {
+    const bool fault = held_key_watchdog_fault_;
+    held_key_watchdog_fault_ = false;
+    return fault;
 }
 
 bool CommandExecutor::active() const noexcept {
@@ -987,6 +982,7 @@ void CommandExecutor::CancelHeldKeyWatchdog() {
 
 void CommandExecutor::WatchdogFailure() {
     held_key_watchdog_armed_ = false;
+    held_key_watchdog_fault_ = true;
     hid_.watchdog_release();
     command_arm_available_ = false;
     if (active_) {

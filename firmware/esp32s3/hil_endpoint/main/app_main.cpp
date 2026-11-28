@@ -84,6 +84,9 @@ keyferry::hil::UsbAttachmentLatch g_usb_attachment;
 
 // Queues HilRuntime::SubmitUsbReport on the TinyUSB task (defined after the runtime).
 void RequestUsbReportService();
+#if defined(KEYFERRY_BOARD_EINK)
+TaskHandle_t g_x4_usb_service_task{};
+#endif
 
 constexpr char kTag[] = "keyferry_hil";
 #if defined(KEYFERRY_BOARD_EINK)
@@ -659,460 +662,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
     Unlock();
   }
 
-  void SetUsbMounted(const bool mounted) {
-    if (!Lock()) {
-      return;
-    }
-    usb_mounted_ = mounted;
-#if defined(KEYFERRY_BOARD_EINK)
-    usb_ever_mounted_ = usb_ever_mounted_ || mounted;
-#endif
-#if defined(KEYFERRY_FILE_HANDOFF)
-    if (mounted) file_refresh_in_flight_ = false;
-#endif
-    if (output_mode_ == keyferry::protocol::OutputMode::kBleHid) {
-      Unlock();
-      return;
-    }
-    ++usb_attachment_generation_;
-    if (usb_attachment_generation_ == 0) {
-      ++usb_attachment_generation_;
-    }
-    if (mounted) {
-      hid_.on_transport_ready();
-    } else {
-#if defined(KEYFERRY_BOARD_EINK)
-      StartX4FaultReleaseLocked();
-      if (handheld_leaving_) x4_release_lost_ = true;
-#endif
-      command_.UsbFault();
-      hid_.on_transport_lost();
-#if defined(KEYFERRY_FILE_HANDOFF)
-      ReleaseFileVolumeLocked();
-      file_neutral_pending_ = false;
-#endif
-      authenticated_epoch_ = 0;
-      peer_input_v2_ = false;
-      peer_input_v1_ = false;
-#if defined(KEYFERRY_FILE_HANDOFF)
-      file_negotiated_ = false;
-      file_set_negotiated_ = false;
-#endif
-      disarm_waiting_ = false;
-      provisioning_active_ = false;
-      usb_transfer_in_flight_ = false;
-#if defined(KEYFERRY_BOARD_EINK)
-      x4_draining_transfer_ = false;
-#endif
-      usb_transfer_interface_ = keyferry::hid::InputInterface::keyboard;
-      usb_transfer_mouse_report_ = {};
-      usb_transfer_mouse_token_ = 0;
-      usb_transfer_epoch_ = 0;
-      usb_transfer_generation_ = 0;
-      session_abort_requested_ = true;
-      ClearResults();
-    }
-    Unlock();
-  }
-
-  BootKeyboardReport CurrentReport() {
-    if (!Lock()) {
-      return {};
-    }
-    const auto report = hid_.current_report();
-    Unlock();
-    return report;
-  }
-
-  PointerReport CurrentMouseReport(const bool absolute = false) {
-    if (!Lock()) {
-      return {};
-    }
-    // Relative displacement is an event and is never cached for GET_REPORT or idle traffic.
-    const auto report = hid_.pointer_snapshot(absolute);
-    Unlock();
-    return report;
-  }
-
-  // Main task. BLE-HID output is serviced here; USB reports are submitted from the TinyUSB
-  // task, where bus reset and (re)configuration processing cannot interleave with them.
-  void ServiceUsb() {
-    if (output_mode_ != keyferry::protocol::OutputMode::kUsbHid) {
-      ServiceBleHid();
-      return;
-    }
-    RequestUsbReportService();
-  }
-
-  // TinyUSB task only (deferred by RequestUsbReportService). TinyUSB reopens endpoints only
-  // while processing SET_CONFIGURATION in this same task, so an attachment admitted here is
-  // still the one a report is submitted to.
-  void SubmitUsbReport() {
-    if (output_mode_ != keyferry::protocol::OutputMode::kUsbHid || !Lock()) {
-      return;
-    }
-    // A bus reset, unplug or unconfiguration since the main loop confirmed this attachment
-    // closes admission until the loop has ended the old session.
-    if (!usb_mounted_ || usb_transfer_in_flight_ || !hid_.report_needed() ||
-        !g_usb_attachment.Admits()) {
-      Unlock();
-      return;
-    }
-    const auto interface = hid_.desired_interface();
-    const auto instance = interface == keyferry::hid::InputInterface::keyboard
-                              ? keyferry::hil::kKeyboardHidInstance
-                              : keyferry::hil::kMouseHidInstance;
-    if (!tud_hid_n_ready(instance)) {
-      Unlock();
-      return;
-    }
-    bool queued = false;
-    if (interface == keyferry::hid::InputInterface::keyboard) {
-      const auto report = hid_.desired_report();
-      queued = tud_hid_n_report(instance, 0, &report, sizeof(report));
-      if (queued) {
-        usb_transfer_report_ = report;
-        usb_transfer_mouse_report_ = {};
-        usb_transfer_mouse_token_ = 0;
-        if (!keyferry::hid::is_zero(report)) {
-          command_.UsbReportAccepted(
-              report, keyferry::command::IdfHeldKeyWatchdog::NowMs());
-        }
-      }
-    } else {
-      const auto report = hid_.desired_mouse_report();
-      const auto token = hid_.desired_mouse_logical_token();
-#if defined(KEYFERRY_POINTER_EXTENDED)
-      usb_transfer_pointer_length_ = keyferry::hid::SerializePointerReport(report, &usb_transfer_pointer_bytes_);
-      queued = tud_hid_n_report(instance, 0, usb_transfer_pointer_bytes_.data(), usb_transfer_pointer_length_);
-#else
-      const keyferry::hid::BootMouseReport boot{report.buttons, report.x, report.y};
-      usb_transfer_pointer_length_ = sizeof(boot);
-      std::memcpy(usb_transfer_pointer_bytes_.data(), &boot, sizeof(boot));
-      queued = tud_hid_n_report(instance, 0, &boot, sizeof(boot));
-#endif
-      if (queued) {
-        usb_transfer_report_ = {};
-        usb_transfer_mouse_report_ = report;
-        usb_transfer_mouse_token_ = token;
-        if (!keyferry::hid::is_zero(report)) {
-          command_.UsbMouseReportAccepted(
-              report, token, keyferry::command::IdfHeldKeyWatchdog::NowMs());
-        }
-      }
-    }
-    if (queued) {
-      usb_transfer_in_flight_ = true;
-      usb_transfer_interface_ = interface;
-      usb_transfer_epoch_ = authenticated_epoch_;
-      usb_transfer_generation_ = usb_attachment_generation_;
-    }
-    Unlock();
-  }
-
-  void UsbReportCompleted(const std::uint8_t instance,
-                          const std::uint8_t* report_bytes,
-                          const std::uint16_t length) {
-    if (!Lock()) {
-      return;
-    }
-    const auto expected_instance =
-        usb_transfer_interface_ == keyferry::hid::InputInterface::keyboard
-            ? keyferry::hil::kKeyboardHidInstance
-            : keyferry::hil::kMouseHidInstance;
-    const bool keyboard =
-        usb_transfer_interface_ == keyferry::hid::InputInterface::keyboard;
-    const auto expected_length = keyboard ? sizeof(BootKeyboardReport)
-                                          : usb_transfer_pointer_length_;
-    const void* expected_report = keyboard
-                                      ? static_cast<const void*>(&usb_transfer_report_)
-                                      : static_cast<const void*>(usb_transfer_pointer_bytes_.data());
-    if (!usb_transfer_in_flight_ || report_bytes == nullptr ||
-        instance != expected_instance || length != expected_length ||
-        usb_transfer_generation_ != usb_attachment_generation_ ||
-        usb_transfer_epoch_ != authenticated_epoch_ ||
-        std::memcmp(report_bytes, expected_report, expected_length) != 0) {
-      UsbTransferFailedLocked();
-      Unlock();
-      return;
-    }
-    const auto keyboard_report = usb_transfer_report_;
-    const auto mouse_report = usb_transfer_mouse_report_;
-    const auto mouse_token = usb_transfer_mouse_token_;
-    usb_transfer_in_flight_ = false;
-    usb_transfer_report_ = {};
-    usb_transfer_mouse_report_ = {};
-    usb_transfer_mouse_token_ = 0;
-    usb_transfer_epoch_ = 0;
-    usb_transfer_generation_ = 0;
-#if defined(KEYFERRY_BOARD_EINK)
-    if (x4_draining_transfer_) {
-      x4_draining_transfer_ = false;
-      Unlock();
-      return;
-    }
-#endif
-    // Neutral evidence advances only after a matching TinyUSB completion callback.
-    if (keyboard && keyferry::hid::is_zero(keyboard_report)) {
-      command_.UsbReportAccepted(
-          keyboard_report, keyferry::command::IdfHeldKeyWatchdog::NowMs());
-    } else if (!keyboard && keyferry::hid::is_zero(mouse_report)) {
-      command_.UsbMouseReportAccepted(
-          mouse_report, mouse_token,
-          keyferry::command::IdfHeldKeyWatchdog::NowMs());
-    }
-    Unlock();
-  }
-
-  void UsbReportFailed(const std::uint8_t instance) {
-    if (!Lock()) {
-      return;
-    }
-    // Any failed callback is terminal. The instance still participates in the
-    // explicit callback dispatch; there is no safe report to acknowledge.
-    static_cast<void>(instance);
-    UsbTransferFailedLocked();
-    Unlock();
-  }
-
-  void Poll() {
-    if (!Lock()) {
-      return;
-    }
-    command_.Poll(keyferry::command::IdfHeldKeyWatchdog::NowMs());
-#if defined(KEYFERRY_FILE_HANDOFF)
-    const auto now_ms = keyferry::command::IdfHeldKeyWatchdog::NowMs();
-    if (file_volume_ != nullptr &&
-        file_volume_->Status().state == keyferry::file_handoff::State::kReceiving &&
-        now_ms - file_upload_last_ms_ > 30000) {
-      ReleaseFileVolumeLocked();
-    }
-#endif
-    Unlock();
-  }
-
-  void FailClosed(std::uint64_t) override {
-    if (!Lock()) {
-      return;
-    }
-#if defined(KEYFERRY_BOARD_EINK)
-    // A TLS teardown after exit admission closes must leave the fresh USB
-    // neutral barrier owned by the supervisor.
-    if (handheld_leaving_) {
-      Unlock();
-      return;
-    }
-    const bool supervise_release = StartX4FaultReleaseLocked();
-#endif
-    command_.EndSession();
-#if defined(KEYFERRY_FILE_HANDOFF)
-    ReleaseFileVolumeLocked();
-#endif
-    hid_.fault();
-#if defined(KEYFERRY_BOARD_EINK)
-    if (supervise_release) hid_.request_dual_neutral();
-#endif
-    ClearResults();
-    authenticated_epoch_ = 0;
-    peer_input_v1_ = false;
-    peer_input_v2_ = false;
-#if defined(KEYFERRY_FILE_HANDOFF)
-    file_negotiated_ = false;
-    file_set_negotiated_ = false;
-    file_neutral_pending_ = false;
-#endif
-    disarm_waiting_ = false;
-    provisioning_active_ = false;
-    Unlock();
-  }
-
-#if defined(KEYFERRY_BOARD_HANDHELD) || defined(KEYFERRY_BOARD_EINK)
-  // End the session, close admission, cancel work and request fresh keyboard
-  // and mouse neutral reports. The board supervisor owns the ensuing restart.
-  bool BeginHandheldLeave() {
-    if (!Lock()) {
-      return false;
-    }
-    const bool maintenance_busy =
-        provisioning_active_ || local_maintenance_active_ || restart_committed_;
-    if (kX4Classic ? handheld_leaving_ : !handheld_leaving_ && maintenance_busy) {
-      Unlock();
-      return false;
-    }
-    handheld_leaving_ = true;
-    restart_requested_ = false;
-    restart_not_before_ms_ = 0;
-    command_.EndSession();
-#if defined(KEYFERRY_FILE_HANDOFF)
-    ReleaseFileVolumeLocked();
-#endif
-    hid_.request_dual_neutral();
-    authenticated_epoch_ = 0;
-    session_abort_requested_ = true;
-#if defined(KEYFERRY_BOARD_EINK)
-    BeginX4ReleaseLocked();
-    ClearResults();
-#endif
-    Unlock();
-    return true;
-  }
-
-#if defined(KEYFERRY_BOARD_HANDHELD)
-  bool HandheldNeutralConfirmed() {
-    if (!Lock()) {
-      return false;
-    }
-    const bool confirmed = handheld_leaving_ && NeutralConfirmedLocked();
-    Unlock();
-    return confirmed;
-  }
-#endif
-#endif
-
-#if defined(KEYFERRY_BOARD_EINK)
-  keyferry::x4::ExitState PollX4Exit() {
-    if (!Lock()) return keyferry::x4::ExitState::kUnconfirmed;
-    const bool lost = x4_release_lost_ || !usb_mounted_ ||
-                      x4_exit_attachment_ != g_usb_attachment.Ends() ||
-                      !g_usb_attachment.Admits();
-    auto state = x4_exit_.Poll(MonotonicMilliseconds(), NeutralConfirmedLocked(), lost);
-    if (state == keyferry::x4::ExitState::kConfirmed && x4_fault_releasing_) {
-      // The fault's own attachment confirmed neutral. Future sessions start
-      // disarmed and the interrupted command retains its uncertain result.
-      x4_fault_releasing_ = false;
-      handheld_leaving_ = false;
-      x4_exit_ = {};
-      state = x4_exit_.state();
-    }
-    Unlock();
-    return state;
-  }
-
-  void X4UsbRestoreFailed() {
-    if (!Lock()) return;
-    x4_exit_.UsbRestoreFailed();
-    Unlock();
-  }
-
-  bool TakeX4Screen(const bool transport_allowed, keyferry::x4::DisplayUpdates& updates,
-                    keyferry::x4::Screen* screen) {
-    if (!Lock()) return false;
-    using keyferry::x4::ExitState;
-    using keyferry::x4::Link;
-    const auto exit = x4_exit_.state();
-    const bool uncertain = exit == ExitState::kUnconfirmed || exit == ExitState::kTimeout;
-    const Link link = uncertain || exit == ExitState::kUsbError ? Link::kFault
-                     : !transport_allowed ? Link::kLocked
-                     : authenticated_epoch_ != 0 ? Link::kAuthenticated : Link::kConnecting;
-    const auto result = uncertain ? keyferry::protocol::ResultCode::kUnknown : x4_result_;
-    updates.Publish({link, hid_.armed(), result, keyferry::x4::StoreStatus::kReady, exit});
-    const auto now = MonotonicMilliseconds();
-    const bool typing = !handheld_leaving_ &&
-                        (command_.active() || hid_.armed() || usb_transfer_in_flight_);
-    if (typing) x4_last_input_ms_ = now;
-    // Reserve the panel before releasing the ARM lock. BUSY waits never
-    // hold that lock, so DISARM and USB release keep running.
-    const bool painting = updates.Take(
-        !handheld_leaving_ && now - x4_last_input_ms_ < 250, screen);
-    x4_refresh_in_flight_ = painting;
-    Unlock();
-    return painting;
-  }
-
-  void EndX4Refresh() {
-    if (!Lock()) return;
-    x4_refresh_in_flight_ = false;
-    Unlock();
-  }
-#endif
-
-  bool SessionAuthenticated(const std::uint64_t epoch,
-                            const keyferry::endpoint::SessionReady& ready) override {
-    if (epoch == 0 ||
-        (ready.capability_mask &
-         static_cast<std::uint32_t>(keyferry::protocol::Capability::kKeyboard)) == 0 ||
-        !Lock()) {
-      return false;
-    }
-    ClearResults();
-    // The authenticated control plane remains available while a paired BLE
-    // keyboard is idle or temporarily disconnected. Effectful admission is
-    // separately gated on OutputReadyLocked() in CommandScopedArm().
-    if (provisioning_active_ || local_maintenance_active_ || handheld_leaving_) {
-      Unlock();
-      return false;
-    }
-    authenticated_epoch_ = epoch;
-#if defined(KEYFERRY_FILE_HANDOFF)
-    file_negotiated_ =
-        (ready.capability_mask & static_cast<std::uint32_t>(
-            keyferry::protocol::Capability::kUsbFileHandoffV1)) != 0;
-    file_set_negotiated_ =
-        (ready.capability_mask & static_cast<std::uint32_t>(
-            keyferry::protocol::Capability::kUsbFileSetV2)) != 0;
-    file_neutral_pending_ = false;
-#endif
-    peer_input_v2_ = (ready.capability_mask & static_cast<std::uint32_t>(keyferry::protocol::Capability::kPointerExtendedV1)) != 0;
-    peer_input_v1_ =
-        (ready.capability_mask &
-         static_cast<std::uint32_t>(
-             keyferry::protocol::Capability::kMouseRelativeV1)) != 0;
-    command_.BeginSession(epoch, peer_input_v1_, peer_input_v2_);
-    Unlock();
-    return true;
-  }
-
-  bool CommandScopedArm(const std::uint64_t epoch,
-                        const std::uint32_t next_command_sequence) override {
-    if (!Lock()) {
-      return false;
-    }
-    const bool armed = !provisioning_active_ && !local_maintenance_active_ &&
-                         !handheld_leaving_ && OutputReadyLocked() &&
-#if defined(KEYFERRY_BOARD_EINK)
-                         !x4_refresh_in_flight_ &&
-#endif
-#if defined(KEYFERRY_FILE_HANDOFF)
-                         !FileArmBlockedLocked() &&
-#endif
-                         epoch == authenticated_epoch_ &&
-                        command_.CommandScopedArm(epoch, next_command_sequence);
-#if defined(KEYFERRY_FILE_HANDOFF)
-    if (armed) file_neutral_pending_ = false;
-#endif
-    Unlock();
-    return armed;
-  }
-
-  bool Disarm(const std::uint64_t epoch) override {
-    if (!Lock()) {
-      return false;
-    }
-    const bool matched = epoch != 0 && epoch == authenticated_epoch_;
-    if (matched) {
-      command_.EndSession();
-      command_.BeginSession(epoch, peer_input_v1_, peer_input_v2_);
-      disarm_waiting_ = true;
-    }
-    Unlock();
-    return matched;
-  }
-
-  bool DisarmComplete(const std::uint64_t epoch) override {
-    if (!Lock()) {
-      return false;
-    }
-    const bool complete =
-        disarm_waiting_ && epoch != 0 && epoch == authenticated_epoch_ &&
-        keyferry::hid::is_zero(hid_.current_report()) &&
-        keyferry::hid::is_zero(hid_.current_mouse_report()) &&
-        !hid_.report_needed() && !usb_transfer_in_flight_;
-    if (complete) {
-      disarm_waiting_ = false;
-    }
-    Unlock();
-    return complete;
-  }
+#include "hil_usb_runtime.inc"
 
   bool AuthenticatedFrame(const std::uint64_t epoch,
                           const keyferry::protocol::DecodedFrame& frame) override {
@@ -1146,7 +696,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
                           keyferry::hid::is_zero(hid_.desired_report()) &&
                           keyferry::hid::is_zero(hid_.current_mouse_report()) &&
                           keyferry::hid::is_zero(hid_.desired_mouse_report()) &&
-                          !hid_.report_needed() && !usb_transfer_in_flight_ &&
+                          !hid_.report_needed() && !usb_transfer_.pending &&
                           !ble_release_in_flight_;
         handled = safe &&
                   (requested == stored_output_mode_ ||
@@ -1205,7 +755,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
                           keyferry::hid::is_zero(hid_.desired_report()) &&
                           keyferry::hid::is_zero(hid_.current_mouse_report()) &&
                           keyferry::hid::is_zero(hid_.desired_mouse_report()) &&
-                          !hid_.report_needed() && !usb_transfer_in_flight_ &&
+                          !hid_.report_needed() && !usb_transfer_.pending &&
                           !ble_release_in_flight_;
         handled = safe &&
                   (requested == stored_display_orientation_ ||
@@ -1235,7 +785,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
                 keyferry::hid::is_zero(hid_.desired_report()),
             keyferry::hid::is_zero(hid_.current_mouse_report()) &&
                 keyferry::hid::is_zero(hid_.desired_mouse_report()),
-            hid_.report_needed(), usb_transfer_in_flight_,
+            hid_.report_needed(), usb_transfer_.pending,
             ble_release_in_flight_};
         const bool safe = !pending_mode_status_.available &&
                           !pending_bond_reset_status_.available &&
@@ -1703,7 +1253,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
         keyferry::hid::is_zero(hid_.desired_report()) &&
         keyferry::hid::is_zero(hid_.current_mouse_report()) &&
         keyferry::hid::is_zero(hid_.desired_mouse_report()) &&
-        !hid_.report_needed() && !usb_transfer_in_flight_ &&
+        !hid_.report_needed() && !usb_transfer_.pending &&
         !ble_release_in_flight_;
     if (safe) {
       provisioning_active_ = true;
@@ -1739,7 +1289,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
         keyferry::hid::is_zero(hid_.desired_report()) &&
         keyferry::hid::is_zero(hid_.current_mouse_report()) &&
         keyferry::hid::is_zero(hid_.desired_mouse_report()) &&
-        !hid_.report_needed() && !usb_transfer_in_flight_ &&
+        !hid_.report_needed() && !usb_transfer_.pending &&
         !ble_release_in_flight_;
     Unlock();
     return safe;
@@ -1792,7 +1342,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
                       keyferry::hid::is_zero(hid_.desired_report()) &&
                       keyferry::hid::is_zero(hid_.current_mouse_report()) &&
                       keyferry::hid::is_zero(hid_.desired_mouse_report()) &&
-                      !hid_.report_needed() && !usb_transfer_in_flight_ &&
+                      !hid_.report_needed() && !usb_transfer_.pending &&
                       !ble_release_in_flight_;
     provisioning_active_ = false;
     provisioning_from_local_maintenance_ = false;
@@ -2151,32 +1701,6 @@ class HilRuntime final : public keyferry::transport::Delegate,
   }
 #endif
 
-  bool FileNeutralIdleLocked() const {
-    return
-         !command_.active() && !hid_.armed() &&
-         keyferry::hid::is_zero(hid_.current_report()) &&
-         keyferry::hid::is_zero(hid_.desired_report()) &&
-         keyferry::hid::is_zero(hid_.current_mouse_report()) &&
-         keyferry::hid::is_zero(hid_.desired_mouse_report()) &&
-         !hid_.report_needed() && !usb_transfer_in_flight_ &&
-         !ble_release_in_flight_;
-  }
-
-  bool NeutralConfirmedLocked() {
-    const bool stable = FileNeutralIdleLocked();
-    const auto required_neutral =
-        output_mode_ == keyferry::protocol::OutputMode::kUsbHid
-            ? static_cast<std::uint8_t>(keyferry::hid::kKeyboardNeutral |
-                                        keyferry::hid::kMouseNeutral)
-            : static_cast<std::uint8_t>(keyferry::hid::kKeyboardNeutral);
-    const bool output_transport_unavailable =
-        output_mode_ == keyferry::protocol::OutputMode::kBleHid &&
-        !ble_transport_ready_ && !ble_hid_.ready();
-    return keyferry::local_management::NeutralizationSatisfied(
-        stable, hid_.neutral_mask(), required_neutral,
-        output_transport_unavailable);
-  }
-
 #if defined(KEYFERRY_FILE_HANDOFF)
   bool FileArmBlockedLocked() const {
     return (file_volume_ != nullptr &&
@@ -2189,12 +1713,6 @@ class HilRuntime final : public keyferry::transport::Delegate,
            file_refresh_ready_ || file_refresh_in_flight_;
   }
 #endif
-
-  bool OutputReadyLocked() const {
-    return output_mode_ == keyferry::protocol::OutputMode::kUsbHid
-               ? usb_mounted_
-               : ble_hid_.ready();
-  }
 
   void ServiceBleHid() {
     if (!Lock()) {
@@ -2256,31 +1774,6 @@ class HilRuntime final : public keyferry::transport::Delegate,
 
   void Unlock() { xSemaphoreGive(lock_); }
 
-#if defined(KEYFERRY_BOARD_EINK)
-  void BeginX4ReleaseLocked() {
-    // Drain a queued transfer from this attachment without treating its
-    // completion as evidence for the newly requested neutral pair.
-    x4_draining_transfer_ = usb_transfer_in_flight_;
-    usb_transfer_epoch_ = 0;
-    x4_exit_attachment_ = g_usb_attachment.Ends();
-    x4_exit_.Begin(MonotonicMilliseconds(), usb_ever_mounted_);
-  }
-
-  bool StartX4FaultReleaseLocked() {
-    if (handheld_leaving_ || !usb_ever_mounted_ ||
-        (!command_.active() && keyferry::hid::is_zero(hid_.current_report()) &&
-         keyferry::hid::is_zero(hid_.current_mouse_report()) &&
-         keyferry::hid::is_zero(usb_transfer_report_) &&
-         keyferry::hid::is_zero(usb_transfer_mouse_report_))) {
-      return false;
-    }
-    handheld_leaving_ = true;
-    x4_fault_releasing_ = true;
-    BeginX4ReleaseLocked();
-    return true;
-  }
-#endif
-
   void ClearResults() {
     results_.fill({});
     result_head_ = 0;
@@ -2296,36 +1789,6 @@ class HilRuntime final : public keyferry::transport::Delegate,
     file_refresh_ready_ = false;
     file_clear_on_detach_ = false;
 #endif
-  }
-
-  void UsbTransferFailedLocked() {
-#if defined(KEYFERRY_BOARD_EINK)
-    if (handheld_leaving_) x4_release_lost_ = true;
-    const bool supervise_release = StartX4FaultReleaseLocked();
-    x4_draining_transfer_ = false;
-#endif
-    usb_transfer_in_flight_ = false;
-    usb_transfer_interface_ = keyferry::hid::InputInterface::keyboard;
-    usb_transfer_report_ = {};
-    usb_transfer_mouse_report_ = {};
-    usb_transfer_mouse_token_ = 0;
-    usb_transfer_epoch_ = 0;
-    usb_transfer_generation_ = 0;
-    command_.UsbFault();
-#if defined(KEYFERRY_BOARD_EINK)
-    if (supervise_release) hid_.request_dual_neutral();
-#endif
-#if defined(KEYFERRY_FILE_HANDOFF)
-    ReleaseFileVolumeLocked();
-    file_negotiated_ = false;
-    file_set_negotiated_ = false;
-#endif
-    authenticated_epoch_ = 0;
-    peer_input_v1_ = false;
-    peer_input_v2_ = false;
-    disarm_waiting_ = false;
-    session_abort_requested_ = true;
-    ClearResults();
   }
 
   bool PopResult(PendingResult* pending) {
@@ -2489,16 +1952,6 @@ class HilRuntime final : public keyferry::transport::Delegate,
   }
 #endif
 
-  static void WatchdogCallback(void* context, const std::uint64_t token,
-                               const std::uint64_t now_ms) {
-    auto* self = static_cast<HilRuntime*>(context);
-    if (!self->Lock()) {
-      return;
-    }
-    self->command_.HeldKeyDeadlineFired(token, now_ms);
-    self->Unlock();
-  }
-
   SemaphoreHandle_t lock_{nullptr};
   keyferry::protocol::OutputMode output_mode_;
   keyferry::protocol::OutputMode stored_output_mode_;
@@ -2521,7 +1974,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
 #endif
   bool usb_mounted_{false};
   std::uint64_t usb_attachment_generation_{0};
-  bool usb_transfer_in_flight_{false};
+  keyferry::hil::UsbReportTransfer usb_transfer_;
   keyferry::hid::InputInterface usb_transfer_interface_{
       keyferry::hid::InputInterface::keyboard};
   BootKeyboardReport usb_transfer_report_{};
@@ -2529,8 +1982,6 @@ class HilRuntime final : public keyferry::transport::Delegate,
   std::size_t usb_transfer_pointer_length_{};
   PointerReport usb_transfer_mouse_report_{};
   std::uint64_t usb_transfer_mouse_token_{0};
-  std::uint64_t usb_transfer_epoch_{0};
-  std::uint64_t usb_transfer_generation_{0};
   bool disarm_waiting_{false};
   bool session_abort_requested_{false};
   bool provisioning_active_{false};
@@ -2543,12 +1994,10 @@ class HilRuntime final : public keyferry::transport::Delegate,
   keyferry::x4::ExitBarrier x4_exit_;
   keyferry::protocol::ResultCode x4_result_{};
   std::uint64_t x4_last_input_ms_{};
-  std::uint32_t x4_exit_attachment_{};
-  bool x4_release_lost_{};
+  std::uint64_t x4_usb_submit_deadline_ms_{};
   bool x4_fault_releasing_{};
-  bool x4_draining_transfer_{};
   bool x4_refresh_in_flight_{};
-  bool usb_ever_mounted_{};
+  bool x4_panel_failed_{};
 #endif
   bool restart_committed_{false};
   std::uint64_t restart_not_before_ms_{0};
@@ -2602,6 +2051,15 @@ void RequestUsbReportService() {
   }
   usbd_defer_func(SubmitUsbReportOnUsbTask, nullptr, false);
 }
+
+#if defined(KEYFERRY_BOARD_EINK)
+void X4UsbServiceTask(void*) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    RequestUsbReportService();
+  }
+}
+#endif
 
 struct DeviceConfigContext {
 #if defined(KEYFERRY_BOARD_EINK)
@@ -3056,7 +2514,7 @@ bool ButtonDown() {
 
 #if defined(KEYFERRY_BOARD_EINK)
 [[noreturn]] void HoldX4StartupFault(const keyferry::x4::StoreStatus stores,
-                                     const bool usb_installed = false) {
+                                     keyferry::x4::UsbHandoff* usb = nullptr) {
   using namespace keyferry::x4;
   Screen screen{};
   screen.link = Link::kFault;
@@ -3067,15 +2525,15 @@ bool ButtonDown() {
   for (;;) {
     if (back.Update((ReadButtons() & kBackButtonMask) != 0,
                     keyferry::command::IdfHeldKeyWatchdog::NowMs()) &&
-        screen.exit != ExitState::kUsbError) {
+        screen.exit != ExitState::kUsbError && screen.exit != ExitState::kPanelError) {
       // Startup never admitted an attachment or a command.
-      if (!usb_installed || RestoreReaderUsb()) {
-        StopDisplay();
-        esp_restart();
+      if (usb == nullptr || RestoreReaderUsb(*usb)) {
+        if (StopDisplay()) esp_restart();
+        screen.exit = ExitState::kPanelError;
+      } else {
+        screen.exit = ExitState::kUsbError;
+        if (StopDisplay()) StartDisplay(screen, false);
       }
-      StopDisplay();
-      screen.exit = ExitState::kUsbError;
-      StartDisplay(screen, false);
     }
     vTaskDelay(1);
   }
@@ -3517,6 +2975,7 @@ extern "C" void tud_hid_report_failed_cb(
 }
 
 extern "C" void tud_suspend_cb(bool) {
+  g_usb_attachment.End();
   g_usb_suspended.store(true, std::memory_order_release);
   if (g_provisioning != nullptr) {
     g_provisioning->TransportLost();
@@ -3793,14 +3252,29 @@ extern "C" void app_main() {
   usb_config.descriptor.string = kStringDescriptors;
   usb_config.descriptor.string_count = std::size(kStringDescriptors);
   usb_config.event_cb = TinyUsbEventCallback;
-  if (tinyusb_driver_install(&usb_config) != ESP_OK) {
+#if defined(KEYFERRY_BOARD_EINK)
+  keyferry::x4::UsbHandoff usb_handoff;
+  const bool usb_started = usb_handoff.InstallOtg(
+      [&usb_config] { return tinyusb_driver_install(&usb_config) == ESP_OK; });
+#else
+  const bool usb_started = tinyusb_driver_install(&usb_config) == ESP_OK;
+#endif
+  if (!usb_started) {
     runtime.FailClosed(0);
     ESP_LOGE(kTag, "TinyUSB install failed");
 #if defined(KEYFERRY_BOARD_EINK)
-    HoldX4StartupFault(keyferry::x4::StoreStatus::kReady);
+    HoldX4StartupFault(keyferry::x4::StoreStatus::kReady, &usb_handoff);
 #endif
     return;
   }
+
+#if defined(KEYFERRY_BOARD_EINK)
+  if (xTaskCreate(X4UsbServiceTask, "kf-x4-usb", 2048, nullptr, 2,
+                  &g_x4_usb_service_task) != pdPASS) {
+    provisioning_adapter.Close();
+    HoldX4StartupFault(keyferry::x4::StoreStatus::kReady, &usb_handoff);
+  }
+#endif
 
   TaskHandle_t transport_task_handle = nullptr;
   if (transport) {
@@ -3818,7 +3292,9 @@ extern "C" void app_main() {
       ESP_LOGE(kTag, "static transport task creation failed");
 #if defined(KEYFERRY_BOARD_EINK)
       provisioning_adapter.Close();
-      HoldX4StartupFault(keyferry::x4::StoreStatus::kReady, true);
+      vTaskDelete(g_x4_usb_service_task);
+      g_x4_usb_service_task = nullptr;
+      HoldX4StartupFault(keyferry::x4::StoreStatus::kReady, &usb_handoff);
 #endif
       return;
     }
@@ -3979,11 +3455,14 @@ extern "C" void app_main() {
       provisioning_adapter.Close();
     }
     if (exit == ExitState::kConfirmed || exit == ExitState::kOffline) {
-      if (RestoreReaderUsb()) {
-        StopDisplay();
-        esp_restart();
+      vTaskDelete(g_x4_usb_service_task);
+      g_x4_usb_service_task = nullptr;
+      if (RestoreReaderUsb(usb_handoff)) {
+        if (StopDisplay()) esp_restart();
+        runtime.X4PanelStopFailed();
+      } else {
+        runtime.X4UsbRestoreFailed();
       }
-      runtime.X4UsbRestoreFailed();
       // TinyUSB may already be gone. The display task can report handoff failure.
       vTaskSuspend(nullptr);
     }

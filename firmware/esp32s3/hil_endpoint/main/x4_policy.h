@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -113,15 +114,24 @@ class BackButton {
 };
 
 enum class ExitState : std::uint8_t {
-  kIdle, kWaiting, kConfirmed, kOffline, kUnconfirmed, kTimeout, kUsbError,
+  kIdle, kWaiting, kConfirmed, kOffline, kUnconfirmed, kTimeout, kUsbError, kPanelError,
 };
 
 class ExitBarrier {
  public:
-  void Begin(const std::uint64_t now_ms, const bool ever_attached = true) {
+  void Begin(const std::uint64_t now_ms, const bool attached = true,
+             const std::uint32_t attachment = 0) {
     if (state_ != ExitState::kIdle) return;
-    state_ = ever_attached ? ExitState::kWaiting : ExitState::kOffline;
+    state_ = attached ? ExitState::kWaiting : ExitState::kOffline;
     started_ms_ = now_ms;
+    attachment_ = attachment;
+  }
+
+  void AttachmentEnded(const bool idle_neutral_confirmed) {
+    if (state_ == ExitState::kWaiting || state_ == ExitState::kConfirmed ||
+        (state_ == ExitState::kIdle && !idle_neutral_confirmed)) {
+      state_ = ExitState::kUnconfirmed;
+    }
   }
 
   ExitState Poll(const std::uint64_t now_ms, const bool neutral_confirmed,
@@ -138,11 +148,41 @@ class ExitBarrier {
   }
 
   ExitState state() const { return state_; }
+  std::uint32_t attachment() const { return attachment_; }
   void UsbRestoreFailed() { state_ = ExitState::kUsbError; }
+  void PanelStopFailed() { state_ = ExitState::kPanelError; }
 
  private:
   ExitState state_{};
   std::uint64_t started_ms_{};
+  std::uint32_t attachment_{};
+};
+
+class UsbHandoff {
+ public:
+  template <typename Install>
+  bool InstallOtg(Install install) {
+    state_ = State::kOtgTouched;
+    if (!install()) return false;
+    state_ = State::kOtgInstalled;
+    return true;
+  }
+
+  template <typename Disconnect, typename Uninstall, typename RouteReader>
+  bool Restore(Disconnect disconnect, Uninstall uninstall, RouteReader route_reader) {
+    if (state_ == State::kUntouched) return true;
+    if (state_ == State::kOtgInstalled) {
+      if (!disconnect() || !uninstall()) return false;
+      state_ = State::kOtgTouched;
+    }
+    if (!route_reader()) return false;
+    state_ = State::kUntouched;
+    return true;
+  }
+
+ private:
+  enum class State : std::uint8_t { kUntouched, kOtgTouched, kOtgInstalled };
+  State state_{};
 };
 
 enum class Link : std::uint8_t { kStarting, kLocked, kConnecting, kAuthenticated, kFault };
@@ -175,6 +215,53 @@ class DisplayUpdates {
   Screen pending_{};
   Screen last_{};
   bool rendered_{};
+};
+
+class DisplayHealth {
+ public:
+  template <typename StartTask>
+  bool Start(const std::uint32_t now_ms, StartTask start_task) {
+    state_.store(State::kStarting);
+    BeginPaint(now_ms);
+    if (start_task()) return true;
+    EndPaint(false);
+    return false;
+  }
+  void BeginPaint(const std::uint32_t now_ms) {
+    paint_started_.store(now_ms);
+    painting_.store(true);
+  }
+  void EndPaint(const bool succeeded) {
+    if (succeeded) {
+      auto initial = State::kStarting;
+      state_.compare_exchange_strong(initial, State::kReady);
+    } else {
+      Fail();
+    }
+    painting_.store(false);
+  }
+  void Fail() { state_.store(State::kFailed); }
+  bool Ready() const { return state_.load() == State::kReady; }
+  bool Failed(const std::uint32_t now_ms) {
+    if (painting_.load() && now_ms - paint_started_.load() >= 8000) Fail();
+    return state_.load() == State::kFailed;
+  }
+
+  template <typename Clock, typename Delay, typename Stopped>
+  static bool WaitForStop(Clock now, Delay delay, Stopped stopped) {
+    const auto started = now();
+    while (!stopped()) {
+      if (now() - started >= 500) return false;
+      delay();
+    }
+    return true;
+  }
+
+ private:
+  enum class State : std::uint8_t { kStarting, kReady, kFailed };
+  std::atomic<State> state_{};
+  std::atomic<std::uint32_t> paint_started_{};
+  std::atomic_bool painting_{};
 };
 
 }  // namespace keyferry::x4
