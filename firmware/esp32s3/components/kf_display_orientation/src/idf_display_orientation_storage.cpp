@@ -11,8 +11,8 @@ constexpr char kPowerKey[] = "power_v1";
 
 }  // namespace
 
-IdfStorage::IdfStorage() {
-  ready_ = nvs_open(kNamespace, NVS_READWRITE, &handle_) == ESP_OK;
+IdfStorage::IdfStorage(const char* partition) {
+  ready_ = nvs_open_from_partition(partition, kNamespace, NVS_READWRITE, &handle_) == ESP_OK;
 }
 
 IdfStorage::~IdfStorage() {

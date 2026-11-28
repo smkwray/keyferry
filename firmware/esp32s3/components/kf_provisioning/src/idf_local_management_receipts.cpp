@@ -10,8 +10,8 @@ constexpr char kKeys[2][3] = {"ra", "rb"};
 
 class Handle final {
  public:
-  explicit Handle(const nvs_open_mode_t mode) {
-    result_ = nvs_open(kNamespace, mode, &handle_);
+  Handle(const char* partition, const nvs_open_mode_t mode) {
+    result_ = nvs_open_from_partition(partition, kNamespace, mode, &handle_);
     valid_ = result_ == ESP_OK;
   }
   ~Handle() {
@@ -36,7 +36,7 @@ ReceiptBlobReadStatus IdfReceiptBlobStorage::Read(
   if (slot > 1 || output == nullptr) {
     return ReceiptBlobReadStatus::kIoError;
   }
-  Handle handle(NVS_READONLY);
+  Handle handle(partition_, NVS_READONLY);
   if (!handle.valid()) {
     return handle.result() == ESP_ERR_NVS_NOT_FOUND
                ? ReceiptBlobReadStatus::kNotFound
@@ -58,7 +58,7 @@ bool IdfReceiptBlobStorage::Write(const std::uint8_t slot,
   if (slot > 1) {
     return false;
   }
-  Handle handle(NVS_READWRITE);
+  Handle handle(partition_, NVS_READWRITE);
   return handle.valid() &&
          nvs_set_blob(handle.get(), kKeys[slot], data.data(), data.size()) ==
              ESP_OK &&

@@ -4,14 +4,19 @@
 
 namespace keyferry::local_management {
 
-// Uses two fixed blobs in the existing NVS partition. The application must
-// initialize NVS first. This adapter never erases or reformats NVS.
+// The caller initializes the named partition before use and keeps its label alive.
+// This adapter never erases or reformats NVS.
 class IdfReceiptBlobStorage final : public ReceiptBlobStorage {
  public:
+  explicit IdfReceiptBlobStorage(const char* partition = "nvs") : partition_(partition) {}
+
   ReceiptBlobReadStatus Read(std::uint8_t slot,
                              ReceiptJournalBlob* output) override;
   bool Write(std::uint8_t slot,
              const ReceiptJournalBlob& data) override;
+
+ private:
+  const char* const partition_;
 };
 
 }  // namespace keyferry::local_management

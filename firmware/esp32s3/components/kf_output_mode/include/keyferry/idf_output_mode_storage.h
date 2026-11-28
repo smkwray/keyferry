@@ -7,7 +7,7 @@ namespace keyferry::output_mode {
 
 class IdfStorage final : public Storage {
  public:
-  IdfStorage();
+  explicit IdfStorage(const char* partition = "nvs");
   ~IdfStorage() override;
 
   IdfStorage(const IdfStorage&) = delete;

@@ -10,8 +10,8 @@ constexpr char kAnchorKey[] = "anchor";
 
 class Handle final {
  public:
-  explicit Handle(const nvs_open_mode_t mode) {
-    result_ = nvs_open(kNamespace, mode, &handle_);
+  Handle(const char* partition, const nvs_open_mode_t mode) {
+    result_ = nvs_open_from_partition(partition, kNamespace, mode, &handle_);
     valid_ = result_ == ESP_OK;
   }
 
@@ -38,7 +38,7 @@ AnchorReadStatus IdfRecoveryAnchorStorage::Read(std::uint8_t* output,
   if (output == nullptr || length != kRecoveryAnchorBytes) {
     return AnchorReadStatus::kIoError;
   }
-  Handle handle(NVS_READONLY);
+  Handle handle(partition_, NVS_READONLY);
   if (!handle.valid()) {
     return handle.result() == ESP_ERR_NVS_NOT_FOUND
                ? AnchorReadStatus::kNotFound
@@ -59,7 +59,7 @@ bool IdfRecoveryAnchorStorage::Write(const std::uint8_t* data,
   if (data == nullptr || length != kRecoveryAnchorBytes) {
     return false;
   }
-  Handle handle(NVS_READWRITE);
+  Handle handle(partition_, NVS_READWRITE);
   return handle.valid() &&
          nvs_set_blob(handle.get(), kAnchorKey, data, length) == ESP_OK &&
          nvs_commit(handle.get()) == ESP_OK;
