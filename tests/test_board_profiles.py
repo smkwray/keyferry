@@ -1,18 +1,49 @@
 import copy
 import hashlib
-import importlib.util
+import io
 import json
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("boards", ROOT / "scripts/gen_board_profile.py")
-boards = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(boards)
+sys.path.insert(0, str(ROOT / "scripts"))
+import gen_board_profile as boards
+import gen_protocol
+
 BOARDS = ROOT / "firmware/esp32s3/boards"
 
 class BoardProfileTests(unittest.TestCase):
+    def test_board_profiles_must_match_the_registry(self):
+        profile = json.loads((BOARDS / "m5stack_atoms3_lite/board.json").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "board.json"
+            path.write_text(json.dumps(dict(profile, compatibility_id=255)))
+            with self.assertRaisesRegex(ValueError, "compatibility_id.*per protocol registry"):
+                boards.load_profile(path)
+            path.write_text(json.dumps(dict(profile, id="unregistered")))
+            with self.assertRaisesRegex(ValueError, "unregistered board profile"):
+                boards.load_profile(path)
+
+    def test_registry_check_rejects_stale_board_tables(self):
+        registry = gen_protocol.REGISTRY.read_text(encoding="utf-8")
+        changed = registry.replace('model_name: "X4 Classic"', 'model_name: "Example Board"')
+        self.assertNotEqual(changed, registry)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "messages.yaml"
+            path.write_text(changed, encoding="utf-8")
+            output = io.StringIO()
+            with patch.object(gen_protocol, "REGISTRY", path), \
+                 patch.object(sys, "argv", ["gen_protocol.py", "--check"]), \
+                 redirect_stdout(output), \
+                 self.assertRaisesRegex(SystemExit, "generated protocol files are stale"):
+                gen_protocol.main()
+        for table in (gen_protocol.RUST_OUT, gen_protocol.CPP_OUT, gen_protocol.WIRE_SPEC):
+            self.assertIn(f"STALE    {table.relative_to(ROOT)}", output.getvalue())
+
     def test_existing_generated_headers_match_golden(self):
         # Frozen public outputs from scripts/gen_board_profile.py before displayless profiles.
         # These digests preserve the baseline without requiring an old Git object in a clone.

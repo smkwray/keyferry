@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -551,6 +552,8 @@ def run_cpp_check(compiler: str) -> None:
             if name == "secure-endpoint-test":
                 arguments.append(str(ROOT / "protocol/vectors/typing-stress.hex"))
                 arguments.append(str(ROOT / "protocol/vectors/pointer-session.hex"))
+                identity_vector = ROOT / "protocol/vectors/14-x4-classic-firmware-identity.json"
+                arguments.append(json.loads(identity_vector.read_text(encoding="utf-8"))["wire_hex"])
             run(arguments, cwd=tmp)
 
 

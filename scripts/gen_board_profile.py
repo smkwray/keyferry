@@ -9,6 +9,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from gen_protocol import parse_registry
+
 
 SCHEMA = "keyferry.board-profile.v1"
 IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9_]*$")
@@ -74,7 +76,13 @@ def load_profile(path: Path) -> dict[str, Any]:
         raise ValueError(f"schema must be {SCHEMA}")
     if not isinstance(profile["id"], str) or not IDENTIFIER.fullmatch(profile["id"]):
         raise ValueError("id must be a lowercase underscore identifier")
-    integer(profile["compatibility_id"], 1, 0xFFFF_FFFF, "compatibility_id")
+    compatibility_id = integer(profile["compatibility_id"], 1, 255, "compatibility_id")
+    board = next((board for board in parse_registry().boards
+                  if board.name.lower() == profile["id"]), None)
+    if board is None:
+        raise ValueError(f"unregistered board profile: {profile['id']}")
+    if compatibility_id != board.value:
+        raise ValueError(f"compatibility_id for {profile['id']} must be {board.value} per protocol registry")
     boolean(profile["qualified"], "qualified")
 
     flash = exact_fields(profile["flash"], {"size_mb"}, "flash")

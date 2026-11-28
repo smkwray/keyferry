@@ -105,12 +105,25 @@ protocol_major         1 byte   # exactly 1
 protocol_min_minor     1 byte   # exactly 0 in v1
 protocol_max_minor     1 byte   # exactly 0 in v1
 semantic_release      32 bytes  # 1-31 ASCII SemVer bytes, then NUL padding
-board_compatibility_id 4 bytes  # little-endian; 1 = waveshare_geek_v1_1_reference, 2 = lilygo_t_dongle_s3, 3 = m5stack_atoms3_lite, 4 = waveshare_amoled_1_8
+board_compatibility_id 4 bytes  # little-endian
 digest_kind            1 byte   # 1 = ESP application ELF SHA-256
 elf_sha256             32 bytes
 ```
 
-An old host does not advertise the bit, so new firmware sends no unsolicited response. A new host
+The board compatibility IDs are registered in [messages.yaml](messages.yaml).
+
+<!-- BEGIN GENERATED BOARD IDS -->
+| ID | Profile | Model |
+| --- | --- | --- |
+| 1 | `waveshare_geek_v1_1_reference` | Waveshare GEEK |
+| 2 | `lilygo_t_dongle_s3` | LILYGO |
+| 3 | `m5stack_atoms3_lite` | AtomS3 Lite |
+| 4 | `waveshare_amoled_1_8` | Waveshare AMOLED |
+| 5 | `x4_classic` | X4 Classic |
+<!-- END GENERATED BOARD IDS -->
+
+A controller rejects a firmware identity with an unregistered board ID. A host that predates
+the identity capability does not advertise the bit, so new firmware sends no unsolicited response. A new host
 waits two seconds for the identity response; on silence only, it closes the still-unarmed session and
 permits one reconnect on that physical path advertising legacy `KEYBOARD` alone. A received malformed
 response, TLS failure, or HMAC failure is a hard failure and never enters the legacy path. Firmware

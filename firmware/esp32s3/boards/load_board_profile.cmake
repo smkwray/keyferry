@@ -28,7 +28,9 @@ if(NOT KEYFERRY_BOARD_RESULT EQUAL 0)
     message(FATAL_ERROR "Invalid keyferry board profile: ${KEYFERRY_BOARD_ERROR}")
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${KEYFERRY_BOARD_MANIFEST}" "${KEYFERRY_BOARD_GENERATOR}")
+    "${KEYFERRY_BOARD_MANIFEST}" "${KEYFERRY_BOARD_GENERATOR}"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../scripts/gen_protocol.py"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../protocol/messages.yaml")
 
 # A board whose manifest names a handheld shell links firmware/esp32s3/handheld.
 file(READ "${KEYFERRY_BOARD_MANIFEST}" KEYFERRY_BOARD_MANIFEST_TEXT)

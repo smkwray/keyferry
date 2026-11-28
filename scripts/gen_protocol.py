@@ -18,10 +18,20 @@ ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "protocol/messages.yaml"
 RUST_OUT = ROOT / "crates/keyferry-protocol/src/registry.rs"
 CPP_OUT = ROOT / "firmware/common/include/keyferry_protocol_generated.h"
+WIRE_SPEC = ROOT / "protocol/protocol-v1.md"
 
 SECTION_RE = re.compile(r"^([a-z_]+):\s*$")
 ITEM_RE = re.compile(r"^\s+- name:\s+([A-Z0-9_]+)\s*$")
 NUMBER_RE = re.compile(r"^\s+(id|tag|bit):\s+(0x[0-9A-Fa-f]+|\d+)\s*$")
+BOARD_RE = re.compile(
+    r'^  - name: ([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*)\n'
+    r'    id: ([1-9][0-9]{0,2})\n'
+    r'    model_name: "([A-Za-z0-9][A-Za-z0-9 ._-]*)"$'
+)
+BOARD_SPEC_RE = re.compile(
+    r"(?<=<!-- BEGIN GENERATED BOARD IDS -->\n).*?(?=<!-- END GENERATED BOARD IDS -->)",
+    re.DOTALL,
+)
 TOP_NUMBER_RE = re.compile(r"^(max_decoded_frame):\s+(0x[0-9A-Fa-f]+|\d+)\s*$")
 TOP_TEXT_RE = re.compile(r"^(magic_ascii):\s+([A-Za-z0-9]+)\s*$")
 DISCOVERY_RE = re.compile(
@@ -107,6 +117,13 @@ class Entry:
 
 
 @dataclass(frozen=True)
+class Board:
+    name: str
+    value: int
+    model_name: str
+
+
+@dataclass(frozen=True)
 class Registry:
     magic_ascii: str
     max_decoded_frame: int
@@ -121,6 +138,26 @@ class Registry:
     configuration: dict[str, int]
     file_handoff: dict[str, int]
     sections: dict[str, list[Entry]]
+    boards: list[Board]
+
+
+def parse_boards(lines: list[str]) -> list[Board]:
+    if not lines or len(lines) % 3:
+        raise SystemExit("protocol board_ids must contain complete board records")
+    boards = []
+    for offset in range(0, len(lines), 3):
+        match = BOARD_RE.fullmatch("\n".join(lines[offset:offset + 3]))
+        if match is None:
+            raise SystemExit("invalid protocol board_ids record")
+        name, raw_value, model_name = match.groups()
+        value = int(raw_value)
+        if value > 255:
+            raise SystemExit(f"board {name} ID must fit the Local Management u8 field")
+        if any(board.name == name or board.value == value or board.model_name == model_name
+               or camel(board.name) == camel(name) for board in boards):
+            raise SystemExit(f"duplicate board name, ID, or model name: {name}")
+        boards.append(Board(name, value, model_name))
+    return boards
 
 
 def parse_registry() -> Registry:
@@ -135,6 +172,8 @@ def parse_registry() -> Registry:
     roaming: dict[str, str] = {}
     configuration: dict[str, int] = {}
     file_handoff: dict[str, int] = {}
+    board_lines: list[str] = []
+    seen_board_section = False
 
     for line_number, raw in enumerate(REGISTRY.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw.split("#", 1)[0].rstrip()
@@ -152,6 +191,13 @@ def parse_registry() -> Registry:
         if match:
             current_section = match.group(1)
             current_name = None
+            if current_section == "board_ids":
+                if seen_board_section:
+                    raise SystemExit("duplicate protocol board_ids section")
+                seen_board_section = True
+            continue
+        if current_section == "board_ids":
+            board_lines.append(line)
             continue
         match = ITEM_RE.match(line)
         if match:
@@ -410,6 +456,7 @@ def parse_registry() -> Registry:
         configuration,
         file_handoff,
         sections,
+        parse_boards(board_lines),
     )
 
 
@@ -636,6 +683,19 @@ def generate_rust(registry: Registry) -> str:
                 lines.append(f'            {entry.name} => Some("{entry.name.lower()}"),')
             lines.extend(["            _ => None,", "        }", "    }"])
         lines.extend(["}", ""])
+    lines.append("pub mod board_id {")
+    for board in registry.boards:
+        lines.append(f"    pub const BOARD_{board.name}: u32 = {board.value};")
+    lines.extend([
+        "",
+        "    /// Model name reported for a registered board compatibility ID.",
+        "    #[must_use]",
+        "    pub const fn board_model_name(value: u32) -> Option<&'static str> {",
+        "        match value {",
+    ])
+    for board in registry.boards:
+        lines.append(f'            BOARD_{board.name} => Some("{board.model_name}"),')
+    lines.extend(["            _ => None,", "        }", "    }", "}", ""])
     return "\n".join(lines)
 
 
@@ -853,8 +913,37 @@ def generate_cpp(registry: Registry) -> str:
             lines.append(f"  k{camel(entry.name)} = 0x{entry.value:0{width}X},")
         lines.extend(["};", ""])
 
-    lines.extend(["}  // namespace keyferry::protocol", ""])
+    lines.append("enum class BoardId : std::uint32_t {")
+    for board in registry.boards:
+        lines.append(f"  k{camel(board.name)} = {board.value},")
+    lines.extend([
+        "};",
+        "",
+        "constexpr const char* BoardModelName(std::uint32_t value) {",
+        "  switch (static_cast<BoardId>(value)) {",
+    ])
+    for board in registry.boards:
+        lines.append(f'    case BoardId::k{camel(board.name)}: return "{board.model_name}";')
+    lines.extend([
+        "    default: return nullptr;",
+        "  }",
+        "}",
+        "",
+        "}  // namespace keyferry::protocol",
+        "",
+    ])
     return "\n".join(lines)
+
+
+def generate_wire_spec(registry: Registry) -> str:
+    table = ["| ID | Profile | Model |", "| --- | --- | --- |"]
+    table.extend(f"| {board.value} | `{board.name.lower()}` | {board.model_name} |"
+                 for board in registry.boards)
+    current = WIRE_SPEC.read_text(encoding="utf-8")
+    updated, count = BOARD_SPEC_RE.subn("\n".join(table) + "\n", current)
+    if count != 1:
+        raise SystemExit("wire spec must contain one generated board-ID table")
+    return updated
 
 
 def check_or_write(path: Path, expected: str, *, write: bool) -> bool:
@@ -882,6 +971,7 @@ def main() -> None:
     ok = True
     ok &= check_or_write(RUST_OUT, generate_rust(registry), write=args.write)
     ok &= check_or_write(CPP_OUT, generate_cpp(registry), write=args.write)
+    ok &= check_or_write(WIRE_SPEC, generate_wire_spec(registry), write=args.write)
     if not ok:
         raise SystemExit("generated protocol files are stale; run scripts/gen_protocol.py --write")
 

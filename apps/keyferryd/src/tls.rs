@@ -6717,6 +6717,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_board_rejects_authenticated_inventory_without_legacy_retry() {
+        let credentials = credentials();
+        let transport = TlsTransport::new(credentials.clone()).unwrap();
+        let (server, client) = duplex(4096);
+        let accepting_transport = transport.clone();
+        let accept = tokio::spawn(async move {
+            accepting_transport
+                .accept_stream_on(server, TlsLinkPath::Bluetooth)
+                .await
+        });
+        let (mut client, _) =
+            respond_on_mode(client, &credentials, &credentials.link_secret, false).await;
+        let mut payload = firmware_identity_payload();
+        payload[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        send_frame(
+            &mut client,
+            Frame::v1(keyferry_protocol::message::CAPABILITIES, 1, payload),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            accept.await.unwrap(),
+            Err(TlsTransportError::SessionSetup { stage: "verifying firmware identity", source })
+                if matches!(*source, TlsTransportError::Protocol(ref code) if code == "firmware.identity_board")
+        ));
+        assert!(!transport.is_ready());
+        assert!(transport.session_snapshot().is_none());
+        assert!(!transport
+            .inner
+            .legacy_bluetooth_reconnect
+            .load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
     async fn legacy_firmware_gets_exactly_one_pre_command_reconnect() {
         let credentials = credentials();
         let transport = TlsTransport::new(credentials.clone()).expect("TLS transport");

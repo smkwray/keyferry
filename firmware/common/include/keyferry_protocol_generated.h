@@ -476,4 +476,23 @@ enum class GatewayHandoffReason : std::uint8_t {
   kPreviousGatewayUnavailable = 0x07,
 };
 
+enum class BoardId : std::uint32_t {
+  kWaveshareGeekV11Reference = 1,
+  kLilygoTDongleS3 = 2,
+  kM5stackAtoms3Lite = 3,
+  kWaveshareAmoled18 = 4,
+  kX4Classic = 5,
+};
+
+constexpr const char* BoardModelName(std::uint32_t value) {
+  switch (static_cast<BoardId>(value)) {
+    case BoardId::kWaveshareGeekV11Reference: return "Waveshare GEEK";
+    case BoardId::kLilygoTDongleS3: return "LILYGO";
+    case BoardId::kM5stackAtoms3Lite: return "AtomS3 Lite";
+    case BoardId::kWaveshareAmoled18: return "Waveshare AMOLED";
+    case BoardId::kX4Classic: return "X4 Classic";
+    default: return nullptr;
+  }
+}
+
 }  // namespace keyferry::protocol

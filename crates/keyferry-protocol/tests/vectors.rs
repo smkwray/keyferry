@@ -8,6 +8,7 @@
 //! library only: a minimal leaf-key reader avoids a JSON dependency on the test
 //! suite.
 
+use keyferry_protocol::{capability, firmware_identity, message};
 use keyferry_protocol::{decode_decoded, decode_wire, encode_decoded, encode_wire, Frame};
 use std::fs;
 use std::path::PathBuf;
@@ -118,4 +119,29 @@ fn all_golden_vectors_agree_with_the_rust_codec() {
         "expected at least the seed vectors, found {checked}"
     );
     eprintln!("verified {checked} golden vectors");
+}
+
+#[test]
+fn x4_classic_identity_decodes_from_the_endpoint_wire_vector() {
+    let source = include_str!("../../../protocol/vectors/14-x4-classic-firmware-identity.json");
+    let frame = decode_wire(&parse_hex(&json_string(source, "wire_hex"))).unwrap();
+    assert_eq!(frame.message_type, message::CAPABILITIES);
+    assert_eq!(frame.sequence, 1);
+    let identity = firmware_identity::decode_v1(&frame.payload).unwrap();
+    assert_eq!(
+        identity.board_compatibility_id,
+        firmware_identity::BOARD_X4_CLASSIC
+    );
+    assert_eq!(
+        firmware_identity::board_model_name(identity.board_compatibility_id),
+        Some("X4 Classic")
+    );
+    assert_eq!(identity.release, "0.1.0");
+    assert_eq!(
+        identity.device_capability_mask,
+        capability::KEYBOARD
+            | capability::FIRMWARE_IDENTITY_V1
+            | capability::MOUSE_RELATIVE_V1
+            | capability::LOCAL_MANAGEMENT_V1
+    );
 }

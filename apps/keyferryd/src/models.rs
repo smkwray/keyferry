@@ -110,10 +110,12 @@ mod tests {
     use super::*;
     use keyferry_protocol::firmware_identity::{
         BOARD_LILYGO_T_DONGLE_S3, BOARD_M5STACK_ATOMS3_LITE, BOARD_WAVESHARE_GEEK_V1_1_REFERENCE,
+        BOARD_X4_CLASSIC,
     };
 
     const LILYGO: &str = "11111111-0000-4000-8000-000000000002";
     const ATOM: &str = "22222222-0000-4000-8000-000000000003";
+    const X4: &str = "33333333-0000-4000-8000-000000000005";
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -153,12 +155,14 @@ mod tests {
         first.persist_at(path.clone());
         first.name(LILYGO, Some(BOARD_LILYGO_T_DONGLE_S3));
         first.name(ATOM, Some(BOARD_M5STACK_ATOMS3_LITE));
+        first.name(X4, Some(BOARD_X4_CLASSIC));
         assert!(!path.with_extension("json.tmp").exists());
 
         let restarted = ModelMemory::default();
         restarted.persist_at(path.clone());
         assert_eq!(restarted.name(LILYGO, None), Some("LILYGO"));
         assert_eq!(restarted.name(ATOM, None), Some("AtomS3 Lite"));
+        assert_eq!(restarted.name(X4, None), Some("X4 Classic"));
         fs::remove_dir_all(dir).expect("cleanup");
     }
 

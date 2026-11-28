@@ -669,6 +669,23 @@ file_handoff:
   max_name_bytes: 64
   file_set_status_bytes: 11
 
+board_ids:
+  - name: WAVESHARE_GEEK_V1_1_REFERENCE
+    id: 1
+    model_name: "Waveshare GEEK"
+  - name: LILYGO_T_DONGLE_S3
+    id: 2
+    model_name: "LILYGO"
+  - name: M5STACK_ATOMS3_LITE
+    id: 3
+    model_name: "AtomS3 Lite"
+  - name: WAVESHARE_AMOLED_1_8
+    id: 4
+    model_name: "Waveshare AMOLED"
+  - name: X4_CLASSIC
+    id: 5
+    model_name: "X4 Classic"
+
 capabilities:
   - name: KEYBOARD
     bit: 0x00000001

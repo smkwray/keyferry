@@ -42,6 +42,8 @@ using keyferry::endpoint::PeerKeyAlgorithm;
 using keyferry::endpoint::SessionReady;
 using keyferry::endpoint::TlsClientPolicy;
 using keyferry::endpoint::TlsObservation;
+using keyferry::protocol::BoardId;
+using keyferry::protocol::Capability;
 using keyferry::protocol::DecodedFrame;
 using keyferry::protocol::MessageType;
 
@@ -269,7 +271,7 @@ void TestConfigurationValidation() {
   const std::array<std::uint8_t, 5> release{'0', '.', '1', '.', '0'};
   std::copy(release.begin(), release.end(), identity.release.begin());
   identity.board_compatibility_id =
-      keyferry::endpoint::kWaveshareGeekV1_1CompatibilityId;
+      static_cast<std::uint32_t>(BoardId::kWaveshareGeekV11Reference);
   identity.elf_sha256.fill(0xA5);
   assert(keyferry::endpoint::ValidateFirmwareIdentity(identity));
   const auto file_bit = static_cast<std::uint32_t>(
@@ -290,18 +292,19 @@ void TestConfigurationValidation() {
   identity.release[5] = '+';
   assert(!keyferry::endpoint::ValidateFirmwareIdentity(identity));
   identity.release[5] = 0;
-  identity.board_compatibility_id =
-      keyferry::endpoint::kLilygoTDongleS3CompatibilityId;
-  assert(keyferry::endpoint::ValidateFirmwareIdentity(identity));
-  identity.board_compatibility_id = 3;
-  assert(keyferry::endpoint::ValidateFirmwareIdentity(identity));
-  identity.board_compatibility_id = 4;
-  assert(keyferry::endpoint::ValidateFirmwareIdentity(identity));
-  identity.board_compatibility_id = 5;
-  assert(!keyferry::endpoint::ValidateFirmwareIdentity(identity));
+  for (const auto board : {BoardId::kLilygoTDongleS3, BoardId::kM5stackAtoms3Lite,
+                           BoardId::kWaveshareAmoled18, BoardId::kX4Classic}) {
+    identity.board_compatibility_id = static_cast<std::uint32_t>(board);
+    assert(keyferry::endpoint::ValidateFirmwareIdentity(identity));
+  }
+  for (const auto board : {0U, 0x100U, UINT32_MAX}) {
+    identity.board_compatibility_id = board;
+    assert(!keyferry::endpoint::ValidateFirmwareIdentity(identity));
+  }
 }
 
-void TestHandshakeAndControlBoundary(std::uint32_t board_id = 1) {
+void TestHandshakeAndControlBoundary(BoardId board) {
+  const auto board_id = static_cast<std::uint32_t>(board);
   std::array<std::uint8_t, 16> device_id{};
   for (std::size_t index = 0; index < device_id.size(); ++index) {
     device_id[index] = static_cast<std::uint8_t>(0x20 + index);
@@ -417,7 +420,8 @@ void TestHandshakeAndControlBoundary(std::uint32_t board_id = 1) {
           static_cast<std::uint32_t>(
               keyferry::protocol::Capability::kLocalManagementV1)));
   assert(std::equal(release.begin(), release.end(), identity_response.payload + 8));
-  assert(identity_response.payload[40] == board_id && identity_response.payload[44] == 1);
+  assert(ReadLe32(identity_response.payload + 40) == board_id &&
+         identity_response.payload[44] == 1);
   assert(std::equal(identity.elf_sha256.begin(), identity.elf_sha256.end(),
                     identity_response.payload + 45));
 
@@ -667,6 +671,14 @@ class StressEffects final : public FakeEffects, public keyferry::command::Result
   }
 };
 
+std::vector<std::uint8_t> DecodeHex(const std::string& hex) {
+  assert(!hex.empty() && hex.size() % 2 == 0);
+  std::vector<std::uint8_t> bytes;
+  for (std::size_t i = 0; i < hex.size(); i += 2)
+    bytes.push_back(static_cast<std::uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+  return bytes;
+}
+
 // Splits a Rust-exported wire vector into frames. C++ re-encoding must agree byte for byte, and
 // the production SHA256 profile comes from the commands, not a second authority.
 std::vector<std::vector<std::uint8_t>> ReadVectorFrames(const char* path,
@@ -674,10 +686,7 @@ std::vector<std::vector<std::uint8_t>> ReadVectorFrames(const char* path,
   std::ifstream input(path);
   std::string hex;
   input >> hex;
-  assert(!hex.empty() && hex.size() % 2 == 0);
-  std::vector<std::uint8_t> bytes;
-  for (std::size_t i = 0; i < hex.size(); i += 2)
-    bytes.push_back(static_cast<std::uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+  const auto bytes = DecodeHex(hex);
   std::array<std::uint8_t, keyferry::protocol::kMaxDecodedFrame> scratch{};
   std::vector<std::vector<std::uint8_t>> frames;
   std::size_t begin = 0;
@@ -694,7 +703,9 @@ std::vector<std::vector<std::uint8_t>> ReadVectorFrames(const char* path,
   return frames;
 }
 
-void AuthenticateStressSession(EndpointSession& session) {
+void AuthenticateSession(
+    EndpointSession& session,
+    std::uint32_t capabilities = static_cast<std::uint32_t>(Capability::kKeyboard)) {
   TlsClientPolicy policy{};
   policy.server_name = "controller.invalid"; policy.server_name_length = 18;
   policy.port = 4433; policy.peer_spki_sha256.fill(0xA5);
@@ -708,10 +719,38 @@ void AuthenticateStressSession(EndpointSession& session) {
   std::vector<std::uint8_t> ready(34, 0);
   std::fill_n(ready.begin(), 16, std::uint8_t{1});
   ready[16] = keyferry::protocol::kMajor; ready[17] = keyferry::protocol::kMinor;
-  WriteLe32(ready.data() + 18, 1); WriteLe32(ready.data() + 22, 45000);
+  WriteLe32(ready.data() + 18, capabilities); WriteLe32(ready.data() + 22, 45000);
   WriteLe32(ready.data() + 26, 10000); WriteLe32(ready.data() + 30, 500);
   wire = Frame(MessageType::kSessionReady, 1, ready);
   assert(session.ConsumeTls(wire.data(), wire.size()));
+}
+
+void TestX4FirmwareIdentity(const char* expected_wire) {
+  const std::array<std::uint8_t, 16> device_id{1};
+  FirmwareIdentity identity{};
+  const std::array<std::uint8_t, 5> release{'0', '.', '1', '.', '0'};
+  std::copy(release.begin(), release.end(), identity.release.begin());
+  identity.board_compatibility_id = static_cast<std::uint32_t>(BoardId::kX4Classic);
+  identity.mouse_relative_v1 = true;
+  identity.local_management_v1 = true;
+  for (std::size_t index = 0; index < identity.elf_sha256.size(); ++index) {
+    identity.elf_sha256[index] = static_cast<std::uint8_t>(index + 1);
+  }
+  FakeEffects effects;
+  EndpointSession session(device_id, effects, identity);
+  AuthenticateSession(session, static_cast<std::uint32_t>(Capability::kKeyboard) |
+                                   static_cast<std::uint32_t>(Capability::kFirmwareIdentityV1));
+  assert(session.authenticated());
+  assert(effects.sent == DecodeHex(expected_wire));
+
+  FakeEffects legacy_effects;
+  EndpointSession legacy(device_id, legacy_effects, identity);
+  AuthenticateSession(legacy);
+  assert(legacy.authenticated());
+  std::array<std::uint8_t, keyferry::protocol::kMaxDecodedFrame> scratch{};
+  assert(legacy_effects.send_count == 1);
+  assert(Decode(legacy_effects.sent, scratch).message_type ==
+         static_cast<std::uint8_t>(MessageType::kAuthResponse));
 }
 
 // Feeds `wire` in reads of `split` bytes, so frames straddle TLS record reads.
@@ -736,7 +775,7 @@ void TestRustPointerSession(const char* path) {
     StressEffects effects(profile);
     std::array<std::uint8_t, 16> id{}; id[0] = 1;
     EndpointSession session(id, effects);
-    AuthenticateStressSession(session);
+    AuthenticateSession(session);
     std::size_t f = 0;
     unsigned chunks = 0;
     for (; Decode(frames[f], scratch).message_type == static_cast<std::uint8_t>(MessageType::kArm);
@@ -786,7 +825,7 @@ void TestRustTypingStress(const char* path) {
     StressEffects effects(profile);
     std::array<std::uint8_t, 16> id{}; id[0] = 1;
     EndpointSession session(id, effects);
-    AuthenticateStressSession(session);
+    AuthenticateSession(session);
     std::vector<std::uint8_t> wire;
     for (std::size_t f = 0; f < frames.size(); f += 2) {
       wire = frames[f]; wire.insert(wire.end(), frames[f + 1].begin(), frames[f + 1].end());
@@ -842,8 +881,9 @@ int main(int argc, char** argv) {
   TestConfigurationValidation();
   std::puts("test: handshake-control");
   std::fflush(stdout);
-  TestHandshakeAndControlBoundary();
-  TestHandshakeAndControlBoundary(3);
+  TestHandshakeAndControlBoundary(BoardId::kWaveshareGeekV11Reference);
+  TestHandshakeAndControlBoundary(BoardId::kM5stackAtoms3Lite);
+  if (argc >= 4) TestX4FirmwareIdentity(argv[3]);
   std::puts("test: malformed-oversize");
   std::fflush(stdout);
   TestMalformedAndOversizeFailClosed();

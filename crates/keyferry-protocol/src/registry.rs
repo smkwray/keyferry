@@ -511,3 +511,24 @@ pub mod gateway_handoff_reason {
     pub const RELEASE_FAILED: u8 = 0x06;
     pub const PREVIOUS_GATEWAY_UNAVAILABLE: u8 = 0x07;
 }
+
+pub mod board_id {
+    pub const BOARD_WAVESHARE_GEEK_V1_1_REFERENCE: u32 = 1;
+    pub const BOARD_LILYGO_T_DONGLE_S3: u32 = 2;
+    pub const BOARD_M5STACK_ATOMS3_LITE: u32 = 3;
+    pub const BOARD_WAVESHARE_AMOLED_1_8: u32 = 4;
+    pub const BOARD_X4_CLASSIC: u32 = 5;
+
+    /// Model name reported for a registered board compatibility ID.
+    #[must_use]
+    pub const fn board_model_name(value: u32) -> Option<&'static str> {
+        match value {
+            BOARD_WAVESHARE_GEEK_V1_1_REFERENCE => Some("Waveshare GEEK"),
+            BOARD_LILYGO_T_DONGLE_S3 => Some("LILYGO"),
+            BOARD_M5STACK_ATOMS3_LITE => Some("AtomS3 Lite"),
+            BOARD_WAVESHARE_AMOLED_1_8 => Some("Waveshare AMOLED"),
+            BOARD_X4_CLASSIC => Some("X4 Classic"),
+            _ => None,
+        }
+    }
+}

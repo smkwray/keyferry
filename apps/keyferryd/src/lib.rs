@@ -8819,6 +8819,8 @@ mod tests {
 
     #[tokio::test]
     async fn sticks_are_named_by_reported_model_and_keep_it_while_offline() {
+        use keyferry_protocol::{capability, firmware_identity::BOARD_X4_CLASSIC};
+
         let gateway_transport = TlsTransport::new(TlsCredentials::new(
             HostIdentity::generate().unwrap(),
             [0x22; 16],
@@ -8842,31 +8844,41 @@ mod tests {
         let (_, device) = call_json(&mut router, "GET", uri.clone(), None).await;
         assert_eq!(device["label"], UNKNOWN_MODEL);
 
+        let advertised = capability::KEYBOARD
+            | capability::FIRMWARE_IDENTITY_V1
+            | capability::MOUSE_RELATIVE_V1
+            | capability::LOCAL_MANAGEMENT_V1;
         gateway_transport.set_test_session_snapshot(tls::TlsSessionSnapshot {
             link_path: tls::TlsLinkPath::Wifi,
             protocol_session_id: [0x44; 16],
             firmware_identity: Some(keyferry_protocol::firmware_identity::FirmwareIdentityV1 {
-                device_capability_mask: keyferry_protocol::capability::KEYBOARD
-                    | keyferry_protocol::capability::FIRMWARE_IDENTITY_V1,
+                device_capability_mask: advertised,
                 protocol_min_minor: 0,
                 protocol_max_minor: 0,
-                release: "0.3.0-pointer.10".to_owned(),
-                board_compatibility_id:
-                    keyferry_protocol::firmware_identity::BOARD_LILYGO_T_DONGLE_S3,
+                release: "0.1.0".to_owned(),
+                board_compatibility_id: BOARD_X4_CLASSIC,
                 elf_sha256: [0x5a; 32],
             }),
         });
         // Every picker reads these two endpoints: both name the stick by its model.
         let (_, devices) = call_json(&mut router, "GET", "/v1/devices".to_owned(), None).await;
-        assert_eq!(devices["devices"][0]["label"], "LILYGO");
+        assert_eq!(devices["devices"][0]["label"], "X4 Classic");
         let (_, device) = call_json(&mut router, "GET", uri.clone(), None).await;
-        assert_eq!(device["label"], "LILYGO");
+        assert_eq!(device["label"], "X4 Classic");
+        let firmware: FirmwareView = serde_json::from_value(device["firmware"].clone()).unwrap();
+        assert_eq!(firmware.board_compatibility_id, BOARD_X4_CLASSIC);
+        assert_eq!(firmware.device_capability_mask, advertised);
+        assert!(!firmware.ble_hid_output_v1);
+        assert!(!firmware.ble_hid_bond_reset_v1);
+        assert!(!firmware.screen_power_v1);
+        assert!(!firmware.display_orientation_v1);
+        assert!(!firmware.usb_file_handoff_v1);
 
         // A Wi-Fi drop removes the live report; the stick keeps its model name.
         gateway_transport.clear_test_session_snapshot();
         let (_, device) = call_json(&mut router, "GET", uri, None).await;
         assert!(device.get("firmware").is_none());
-        assert_eq!(device["label"], "LILYGO");
+        assert_eq!(device["label"], "X4 Classic");
     }
 
     #[tokio::test]

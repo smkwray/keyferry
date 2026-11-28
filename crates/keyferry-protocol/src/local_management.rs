@@ -54,6 +54,7 @@ pub enum StatusPageError {
 pub struct DeviceStatus {
     pub active_output_mode: u8,
     pub stored_output_mode: u8,
+    /// Opaque nonzero wire ID, including boards newer than this controller.
     pub board_compatibility_id: u8,
     pub release: [u8; 8],
     pub capabilities: u32,
@@ -1079,11 +1080,12 @@ mod tests {
         );
 
         let mut device = [0; limits::RESPONSE_PAYLOAD_SIZE];
+        let x4_id = u8::try_from(crate::firmware_identity::BOARD_X4_CLASSIC).unwrap();
         device[..12].copy_from_slice(&[
             limits::STATUS_SCHEMA,
             output_mode::USB_HID,
             output_mode::BLE_HID,
-            1,
+            x4_id,
             b'7',
             b'D',
             b'9',
@@ -1094,16 +1096,19 @@ mod tests {
             b'5',
         ]);
         device[12..16].copy_from_slice(&0x0080_0041_u32.to_le_bytes());
-        assert_eq!(
-            decode_status_page(status_page::DEVICE, &device),
-            Ok(StatusPage::Device(DeviceStatus {
-                active_output_mode: output_mode::USB_HID,
-                stored_output_mode: output_mode::BLE_HID,
-                board_compatibility_id: 1,
-                release: *b"7D987C65",
-                capabilities: 0x0080_0041,
-            }))
-        );
+        for board_id in [x4_id, u8::MAX] {
+            device[3] = board_id;
+            assert_eq!(
+                decode_status_page(status_page::DEVICE, &device),
+                Ok(StatusPage::Device(DeviceStatus {
+                    active_output_mode: output_mode::USB_HID,
+                    stored_output_mode: output_mode::BLE_HID,
+                    board_compatibility_id: board_id,
+                    release: *b"7D987C65",
+                    capabilities: 0x0080_0041,
+                }))
+            );
+        }
 
         let mut safety = [0; limits::RESPONSE_PAYLOAD_SIZE];
         safety[0] = limits::STATUS_SCHEMA;

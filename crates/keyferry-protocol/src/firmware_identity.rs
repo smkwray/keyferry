@@ -1,28 +1,11 @@
 use crate::{capability, VERSION_MAJOR, VERSION_MINOR};
 
+pub use crate::registry::board_id::*;
+
 pub const PAYLOAD_LEN: usize = 77;
 pub const SCHEMA_V1: u8 = 1;
 pub const RELEASE_BYTES: usize = 32;
-pub const BOARD_WAVESHARE_GEEK_V1_1_REFERENCE: u32 = 1;
-pub const BOARD_LILYGO_T_DONGLE_S3: u32 = 2;
-pub const BOARD_M5STACK_ATOMS3_LITE: u32 = 3;
-pub const BOARD_WAVESHARE_AMOLED_1_8: u32 = 4;
 pub const DIGEST_ESP_APP_ELF_SHA256: u8 = 1;
-
-/// The owner-facing model name of each registered board, the only board registry.
-///
-/// Stick names everywhere (app, secure text, `keyctl`, MCP) come from this, so the name says
-/// which physical board it is. An unregistered id has no name and fails identity decoding.
-#[must_use]
-pub const fn board_model_name(board_compatibility_id: u32) -> Option<&'static str> {
-    match board_compatibility_id {
-        BOARD_WAVESHARE_GEEK_V1_1_REFERENCE => Some("Waveshare GEEK"),
-        BOARD_LILYGO_T_DONGLE_S3 => Some("LILYGO"),
-        BOARD_M5STACK_ATOMS3_LITE => Some("AtomS3 Lite"),
-        BOARD_WAVESHARE_AMOLED_1_8 => Some("Waveshare AMOLED"),
-        _ => None,
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FirmwareIdentityV1 {
@@ -176,6 +159,7 @@ mod tests {
             (BOARD_LILYGO_T_DONGLE_S3, "LILYGO"),
             (BOARD_M5STACK_ATOMS3_LITE, "AtomS3 Lite"),
             (BOARD_WAVESHARE_AMOLED_1_8, "Waveshare AMOLED"),
+            (BOARD_X4_CLASSIC, "X4 Classic"),
         ];
         for (board, name) in names {
             assert_eq!(board_model_name(board), Some(name));
@@ -185,7 +169,7 @@ mod tests {
         unique.dedup();
         assert_eq!(unique.len(), names.len());
         assert_eq!(board_model_name(0), None);
-        assert_eq!(board_model_name(5), None);
+        assert_eq!(board_model_name(u32::MAX), None);
     }
 
     #[test]
@@ -195,6 +179,7 @@ mod tests {
             BOARD_LILYGO_T_DONGLE_S3,
             BOARD_M5STACK_ATOMS3_LITE,
             BOARD_WAVESHARE_AMOLED_1_8,
+            BOARD_X4_CLASSIC,
         ] {
             let mut candidate = payload();
             candidate[40..44].copy_from_slice(&board.to_le_bytes());
@@ -214,7 +199,8 @@ mod tests {
             (1, 0, FirmwareIdentityError::Capability),
             (5, 2, FirmwareIdentityError::Protocol),
             (8, 0, FirmwareIdentityError::Release),
-            (40, 5, FirmwareIdentityError::Board),
+            (40, 0, FirmwareIdentityError::Board),
+            (43, 1, FirmwareIdentityError::Board),
             (44, 2, FirmwareIdentityError::Digest),
         ];
         for (offset, value, expected) in cases {
