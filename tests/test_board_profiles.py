@@ -131,4 +131,39 @@ class BoardProfileTests(unittest.TestCase):
                 candidate_path.write_text(json.dumps(candidate))
                 with self.assertRaises(ValueError): boards.load_profile(candidate_path)
 
+    def test_x4_classic_header_and_pin_map(self):
+        path = BOARDS / "x4_classic/board.json"
+        profile = boards.load_profile(path)
+        self.assertEqual((profile["compatibility_id"], profile["flash"]["size_mb"]), (5, 16))
+        self.assertFalse(profile["qualified"])
+        self.assertFalse(profile["display"]["present"])
+        self.assertFalse(profile["capabilities"]["removable_storage"])
+        self.assertEqual(profile["eink"], {
+            "width": 800, "height": 480, "pixel_clock_hz": 10_000_000,
+            "rail_gpio": 1, "next_gpio": 2, "previous_gpio": 5, "side_next_gpio": 7,
+            "confirm_gpio": 8, "back_gpio": 9, "reset_gpio": 10, "mosi_gpio": 11,
+            "clk_gpio": 12, "cs_gpio": 13, "dc_gpio": 14, "busy_gpio": 18,
+        })
+        header = boards.render(profile, path)
+        self.assertIn("#define KEYFERRY_BOARD_EINK 1", header)
+        self.assertIn("inline constexpr std::int32_t back_gpio = 9;", header)
+        self.assertNotIn("KEYFERRY_BOARD_HANDHELD", header)
+
+    def test_x4_classic_rejects_straps_overlaps_and_incomplete_profile(self):
+        source = json.loads((BOARDS / "x4_classic/board.json").read_text())
+        for field, value in (
+            ("rail_gpio", 0), ("reset_gpio", 3), ("reset_gpio", 46),
+            ("mosi_gpio", 19), ("back_gpio", 8), ("width", 799), ("busy_gpio", None),
+        ):
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as directory:
+                profile = copy.deepcopy(source)
+                if value is None:
+                    del profile["eink"][field]
+                else:
+                    profile["eink"][field] = value
+                path = Path(directory) / "board.json"
+                path.write_text(json.dumps(profile))
+                with self.assertRaises(ValueError):
+                    boards.load_profile(path)
+
 if __name__ == "__main__": unittest.main()

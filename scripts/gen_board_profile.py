@@ -69,7 +69,8 @@ def load_profile(path: Path) -> dict[str, Any]:
             "capabilities",
             "pins",
         } | ({"indicators"} if "indicators" in profile else set())
-          | ({"handheld"} if "handheld" in profile else set()),
+          | ({"handheld"} if "handheld" in profile else set())
+          | ({"eink"} if "eink" in profile else set()),
         "profile",
     )
     if profile["schema"] != SCHEMA:
@@ -89,8 +90,8 @@ def load_profile(path: Path) -> dict[str, Any]:
     integer(flash["size_mb"], 2, 32, "flash.size_mb")
 
     if profile["display"] == {"present": False}:
-        if "indicators" not in profile and "handheld" not in profile:
-            raise ValueError("a displayless profile requires indicators or a handheld shell")
+        if not {"indicators", "handheld", "eink"} & profile.keys():
+            raise ValueError("a displayless profile requires indicators or a board shell")
         # No LCD hardware is initialized. Keep the C++ layout compatible.
         profile["display"] = dict(present=False, controller="st7735",
             presentation="normal", dc_gpio=0, cs_gpio=0, clk_gpio=0,
@@ -180,6 +181,25 @@ def load_profile(path: Path) -> dict[str, Any]:
         if (display["present"] or "indicators" in profile or not capabilities["touch"]
                 or not capabilities["button"]):
             raise ValueError("a handheld profile needs touch and button and no keyferry display")
+    if "eink" in profile:
+        gpio_fields = {
+            "rail_gpio", "next_gpio", "previous_gpio", "side_next_gpio",
+            "confirm_gpio", "back_gpio", "reset_gpio", "mosi_gpio", "clk_gpio",
+            "cs_gpio", "dc_gpio", "busy_gpio",
+        }
+        eink = exact_fields(profile["eink"], gpio_fields | {
+            "width", "height", "pixel_clock_hz",
+        }, "eink")
+        integer(eink["width"], 800, 800, "eink.width")
+        integer(eink["height"], 480, 480, "eink.height")
+        integer(eink["pixel_clock_hz"], 1_000_000, 10_000_000, "eink.pixel_clock_hz")
+        used = {integer(eink[field], 1, 48, f"eink.{field}") for field in gpio_fields}
+        if len(used) != len(gpio_fields) or used & {0, 3, 45, 46, *pins.values()}:
+            raise ValueError("e-ink pins overlap each other, USB, UART or a strap")
+        if (display["present"] or {"indicators", "handheld"} & profile.keys()
+                or not capabilities["button"] or capabilities["touch"]
+                or capabilities["removable_storage"]):
+            raise ValueError("an e-ink profile requires buttons and the dedicated status shell")
     return profile
 
 
@@ -215,6 +235,11 @@ def render(profile: dict[str, Any], source: Path) -> str:
             extra += f"inline constexpr std::int32_t {name} = {value};\n"
     if "handheld" in profile:
         extra += "\n#define KEYFERRY_BOARD_HANDHELD 1\n"
+    if "eink" in profile:
+        extra += "\n#define KEYFERRY_BOARD_EINK 1\nnamespace eink {\n"
+        for name, value in sorted(profile["eink"].items()):
+            extra += f"inline constexpr std::int32_t {name} = {value};\n"
+        extra += "}  // namespace eink\n"
     return f"""// Generated from {source.name}; do not edit.
 #pragma once
 
