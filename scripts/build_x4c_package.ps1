@@ -1,0 +1,78 @@
+param(
+    [string]$ToolchainRoot = (Split-Path -Parent $PSScriptRoot),
+    [ValidateSet('app', 'loader')][string]$Stage,
+    [string]$Scratch
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$PSNativeCommandUseErrorActionPreference = $true
+$repo = Split-Path -Parent $PSScriptRoot
+Push-Location $repo
+try {
+    if ($Stage) {
+        $version = if ($Stage -eq 'app') { '6.0.3' } else { '5.5.5' }
+        . (Join-Path $PSScriptRoot 'idf_env.ps1') -ToolchainRoot $ToolchainRoot -IdfVersion $version -NoCcache
+        if ((idf.py --version | Select-Object -Last 1) -notmatch "^ESP-IDF v$([regex]::Escape($version))(?:-dirty)?$") {
+            throw "Unexpected ESP-IDF version for $Stage."
+        }
+        $idfCommit = (git -C $env:IDF_PATH rev-parse HEAD).Trim()
+        $compiler = (xtensa-esp32s3-elf-gcc --version | Select-Object -First 1)
+        $toolchain = @{ esp_idf = $version; idf_commit = $idfCommit; compiler = $compiler }
+        $toolchain | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Scratch "$Stage-tools.json")
+        $stageDir = Join-Path $Scratch $Stage
+        $options = @('--no-ccache', '-B', $stageDir, '-DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON')
+        if ($Stage -eq 'app') {
+            idf.py @options -C firmware/esp32s3/hil_endpoint '-DIDF_TARGET=esp32s3' `
+                "-DSDKCONFIG=$stageDir/sdkconfig" '-DKEYFERRY_BOARD=x4_classic' app partition-table
+        } else {
+            $app = Join-Path $Scratch 'app/keyferry_hil_endpoint.bin'
+            idf.py @options -C firmware/x4-classic/loader "-DKF_X4C_APP_IMAGE=$app" bootloader partition-table
+        }
+        exit 0
+    }
+
+    $ToolchainRoot = (Resolve-Path -LiteralPath $ToolchainRoot).Path
+    $commit = (git rev-parse HEAD).Trim()
+    if (git status --porcelain --untracked-files=normal) {
+        throw 'Build from a clean checkout so the manifest identifies its source.'
+    }
+    $env:SOURCE_DATE_EPOCH = (git show -s --format=%ct HEAD).Trim()
+    python (Join-Path $PSScriptRoot 'build_governor.py') --probe
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Run this command through scripts/build_governor.py.'
+    }
+    $env:IDF_PY_BUILD_JOBS = $env:CARGO_BUILD_JOBS
+    $env:CMAKE_BUILD_PARALLEL_LEVEL = $env:CARGO_BUILD_JOBS
+    $build = Join-Path $repo 'build'
+    $scratchDir = Join-Path $build ('x4c-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $scratchDir | Out-Null
+    try {
+        foreach ($part in 'app', 'loader') {
+            pwsh -NoProfile -File $PSCommandPath -ToolchainRoot $ToolchainRoot -Stage $part -Scratch $scratchDir
+        }
+        $publish = Join-Path $scratchDir 'package'
+        New-Item -ItemType Directory -Path $publish | Out-Null
+        python scripts/x4c_package.py $scratchDir $publish $commit
+        if ((git rev-parse HEAD).Trim() -ne $commit -or (git status --porcelain --untracked-files=normal)) {
+            throw 'Checkout changed during the build.'
+        }
+        $parent = Join-Path $build 'x4c-package'
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        $output = Join-Path $parent $commit
+        try {
+            [IO.Directory]::Move($publish, $output)
+        } catch [IO.IOException] {
+            if (-not (Test-Path -LiteralPath $output -PathType Container)) { throw }
+            python scripts/x4c_package.py --compare $publish $output
+        }
+        Write-Output "X4 Classic package: $output"
+    } finally {
+        $resolvedBuild = (Resolve-Path -LiteralPath $build).Path
+        $resolvedScratch = (Resolve-Path -LiteralPath $scratchDir).Path
+        if ((Split-Path -Parent $resolvedScratch) -ne $resolvedBuild) { throw 'Invalid scratch path.' }
+        Remove-Item -LiteralPath $resolvedScratch -Recurse -Force
+    }
+} finally {
+    Pop-Location
+}

@@ -1,14 +1,18 @@
-# Dot-source to enter the pinned ESP-IDF v6.0.3 environment in the caller's scope
+# Dot-source to enter a pinned ESP-IDF environment in the caller's scope
 # (export.ps1 defines idf.py and friends there). Shared by every firmware build script.
-param([Parameter(Mandatory)][string]$ToolchainRoot, [switch]$NoCcache)
+param(
+    [Parameter(Mandatory)][string]$ToolchainRoot,
+    [ValidateSet('6.0.3', '5.5.5')][string]$IdfVersion = '6.0.3',
+    [switch]$NoCcache
+)
 
-$idfExport = Join-Path $ToolchainRoot '.tools\esp-idf-v6.0.3\export.ps1'
-$idfTools = Join-Path $ToolchainRoot '.tools\idf-tools-v6.0.3'
+$idfExport = Join-Path $ToolchainRoot ".tools\esp-idf-v$IdfVersion\export.ps1"
+$idfTools = Join-Path $ToolchainRoot ".tools\idf-tools-v$IdfVersion"
 if (-not (Test-Path -LiteralPath $idfExport -PathType Leaf)) {
-    throw 'Pinned ESP-IDF v6.0.3 is absent; run the project toolchain setup first.'
+    throw "Pinned ESP-IDF v$IdfVersion is absent; run the project toolchain setup first."
 }
 if (-not (Test-Path -LiteralPath $idfTools -PathType Container)) {
-    throw 'Pinned ESP-IDF v6.0.3 tools are absent; run the project toolchain setup first.'
+    throw "Pinned ESP-IDF v$IdfVersion tools are absent; run the project toolchain setup first."
 }
 $env:CCACHE_DIR = 'C:\tools\keyferry-idf-ccache'
 $env:IDF_CCACHE_ENABLE = if ($NoCcache) { '0' } else { '1' }
