@@ -577,9 +577,10 @@ def run_cpp_check(compiler: str) -> None:
 
 
 def run_x4c_check(compiler: str | None) -> None:
-    run([sys.executable, "-m", "unittest", "tests.test_x4c_partitions"])
+    tests = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_x4c*.py"]
     if not compiler:
         print("SKIP: no compiler found for the X4 Classic boot selector")
+        run(tests)
         return
     with tempfile.TemporaryDirectory(prefix="keyferry-x4c-") as raw_tmp:
         tmp = Path(raw_tmp)
@@ -595,6 +596,7 @@ def run_x4c_check(compiler: str | None) -> None:
                        *sources, "-o", str(executable)]
         run(command, cwd=tmp)
         run([str(executable)], cwd=tmp)
+        run(tests, env=os.environ | {"KEYFERRY_X4C_SELECTOR": str(executable)})
 
 
 def main() -> None:

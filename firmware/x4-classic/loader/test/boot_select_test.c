@@ -1,6 +1,7 @@
 #include "kf_boot_select.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -353,8 +354,39 @@ static void check_install_and_recovery(void)
     check(in, flash, KF_BOOT_READER, NO_READER, 0, 0, 0, 0);
 }
 
-int main(void)
+static unsigned nibble(char digit)
 {
+    return (unsigned)(isdigit((unsigned char)digit) ? digit - '0' : tolower((unsigned char)digit) - 'a' + 10);
+}
+
+static void simulate_flash(char **argv)
+{
+    kf_boot_inputs in = default_inputs();
+    flash_model flash;
+    reset_flash(&flash);
+    in.table_recognized = strcmp(argv[2], "derivative") == 0;
+    flash.image = strcmp(argv[3], "match") == 0 ? IMAGE_OK : IMAGE_SUBSTITUTED;
+    if (strcmp(argv[4], "chord") != 0) {
+        in.buttons[0].down = in.buttons[1].down = 0;
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        const char *hex = argv[5 + i];
+        assert(strlen(hex) == KF_OTA_RECORD_SIZE * 2);
+        for (unsigned j = 0; j < KF_OTA_RECORD_SIZE; ++j) {
+            assert(isxdigit((unsigned char)hex[j * 2]) && isxdigit((unsigned char)hex[j * 2 + 1]));
+            in.ota[i][j] = (uint8_t)(nibble(hex[j * 2]) * 16 + nibble(hex[j * 2 + 1]));
+        }
+    }
+    puts(kf_boot_select(&in, hash_image, verify_image, &flash) == KF_BOOT_KEYFERRY
+         ? "keyferry" : "reader");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 7 && strcmp(argv[1], "--simulate-flash") == 0) {
+        simulate_flash(argv);
+        return 0;
+    }
     check_reset_and_buttons();
     check_ota();
     check_install_and_recovery();
