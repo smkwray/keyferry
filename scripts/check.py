@@ -557,11 +557,40 @@ def run_cpp_check(compiler: str) -> None:
             run(arguments, cwd=tmp)
 
 
+def run_x4c_check(compiler: str | None) -> None:
+    run([sys.executable, "-m", "unittest", "tests.test_x4c_partitions"])
+    if not compiler:
+        print("SKIP: no compiler found for the X4 Classic boot selector")
+        return
+    with tempfile.TemporaryDirectory(prefix="keyferry-x4c-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        loader = ROOT / "firmware/x4-classic/loader"
+        selector = loader / "bootloader_components/main"
+        sources = [str(selector / "kf_boot_select.c"), str(loader / "test/boot_select_test.c")]
+        executable = tmp / ("boot-select-test.exe" if sys.platform == "win32" else "boot-select-test")
+        if Path(compiler).name.lower() in {"cl", "cl.exe"}:
+            command = [compiler, "/nologo", "/std:c11", "/W4", "/WX", f"/I{selector}",
+                       *sources, f"/Fe:{executable}"]
+        else:
+            command = [compiler, "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{selector}",
+                       *sources, "-o", str(executable)]
+        run(command, cwd=tmp)
+        run([str(executable)], cwd=tmp)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--strict", action="store_true", help="require Rust and C++ toolchains")
     parser.add_argument("--firmware-only", action="store_true", help="run source, Python and native firmware checks without Rust builds")
+    parser.add_argument("--x4c-loader", action="store_true", help="run the X4 Classic loader host checks only")
     args = parser.parse_args()
+
+    compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("cl")
+    if args.x4c_loader:
+        if not compiler:
+            parser.error("--x4c-loader requires a C compiler")
+        run_x4c_check(compiler)
+        return
 
     run([sys.executable, "scripts/check_process_spawns.py"])
     run([sys.executable, "-m", "unittest", "tests.test_process_spawns"])
@@ -623,7 +652,7 @@ def main() -> None:
     else:
         print("SKIP: cargo not found")
 
-    compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("cl")
+    run_x4c_check(compiler)
     if compiler:
         run_cpp_check(compiler)
     elif args.strict:

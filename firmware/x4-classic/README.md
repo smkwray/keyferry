@@ -1,0 +1,20 @@
+# Keyferry mode for the Xteink X4 Classic
+
+This ESP32-S3 bootloader starts CrossPoint by default. To enter Keyferry on a cold start, hold Bottom Confirm and Power together. To enter from deep sleep, hold Bottom Confirm and wake the reader with Power. Side Next gives CrossPoint priority, including its SD recovery gesture. A software restart returns to CrossPoint.
+
+The selector uses the CrossPoint reference flash layout and keeps both reader OTA slots. It verifies the selected Keyferry app against a SHA-256 digest bound into the loader. An absent or invalid Keyferry app returns control to the reader in the same boot. The alternate OEM layout with the second reader slot at `0x7F0000` is unsupported.
+
+## Build
+
+Activate the ESP-IDF **v5.5.5** environment and run from the repository root.
+
+```text
+idf.py -C firmware/x4-classic/loader -B build/x4c-loader bootloader partition-table
+python scripts/check.py --x4c-loader
+```
+
+The build produces `bootloader/bootloader.bin` and `partition_table/partition-table.bin` under `build/x4c-loader`. To enable Keyferry selection, add `-D KF_X4C_APP_IMAGE=/absolute/path/to/keyferry.bin` before the build targets. Supply the exact Keyferry app binary for the installation. The app slot holds up to 2 MiB. Rebuild the loader when the bound app changes. Without a bound app, the loader starts CrossPoint.
+
+## Limits
+
+This bootloader and partition table require validation and a recoverable backup on the exact device before installation. Replacing just the bootloader with a stock bootloader while keeping the Keyferry table is unsupported. The apps share the same flash trust boundary, so the reader can access Keyferry data. Board-level wake behavior and boot timing still require hardware qualification.
