@@ -1,6 +1,9 @@
 #include <stddef.h>
 #include <string.h>
 
+#ifdef KF_BOOT_HOST_TEST
+#include "boot_test_sdk.h"
+#else
 #include "bootloader_common.h"
 #include "bootloader_flash_priv.h"
 #include "bootloader_hooks.h"
@@ -16,9 +19,10 @@
 #include "soc/io_mux_reg.h"
 #include "soc/rtc.h"
 #include "soc/rtc_io_reg.h"
+#include "kf_install.h"
+#endif
 
 #include "kf_boot_select.h"
-#include "kf_install.h"
 #include "kf_table.h"
 
 #if !CONFIG_IDF_TARGET_ESP32S3 || !CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE || \
@@ -36,9 +40,32 @@
 _Static_assert(sizeof(esp_ota_select_entry_t) == KF_OTA_RECORD_SIZE, "OTA record size");
 _Static_assert(offsetof(esp_ota_select_entry_t, ota_state) == 24, "OTA state offset");
 _Static_assert(offsetof(esp_ota_select_entry_t, crc) == 28, "OTA CRC offset");
-_Static_assert(KF_BOOT_KEYFERRY == TEST_APP_INDEX, "Keyferry test index");
+_Static_assert((int)KF_BOOT_KEYFERRY == (int)TEST_APP_INDEX, "Keyferry test index");
 _Static_assert((int)KF_RESET_POR == (int)RESET_REASON_CHIP_POWER_ON &&
                (int)KF_RESET_DEEP_SLEEP == (int)RESET_REASON_CORE_DEEP_SLEEP, "S3 reset reasons");
+
+typedef struct {
+    uint32_t offset;
+    bool deep_sleep;
+    esp_image_metadata_t image;
+} image_attempt;
+
+static const uint8_t table_digest[KF_BOOT_DIGEST_SIZE] = KF_TABLE_DIGEST;
+static const uint8_t image_digest[KF_BOOT_DIGEST_SIZE] = KF_EXPECTED_IMAGE_DIGEST;
+
+void __attribute__((noreturn)) kf_start_verified_image(const esp_image_metadata_t *image);
+
+#ifndef KF_BOOT_HOST_TEST
+// IDF's loader uses a computed pointer in this build and emits no symbol
+// for the record. Expose its reservation in the ELF for offline comparison.
+#define KF_STRINGIFY_INNER(value) #value
+#define KF_STRINGIFY(value) KF_STRINGIFY_INNER(value)
+_Static_assert(sizeof(rtc_retain_mem_t) == CONFIG_BOOTLOADER_RESERVE_RTC_SIZE,
+               "bootloader RTC record size");
+__asm__(".global kf_rtc_boot_record_start, kf_rtc_boot_record_end\n"
+        ".set kf_rtc_boot_record_end, " KF_STRINGIFY(SOC_RTC_DRAM_HIGH) "\n"
+        ".set kf_rtc_boot_record_start, kf_rtc_boot_record_end - "
+        KF_STRINGIFY(CONFIG_BOOTLOADER_RESERVE_RTC_SIZE));
 
 typedef struct {
     uint32_t gpio_mask;
@@ -59,17 +86,6 @@ typedef struct {
     uint32_t digital_readable;
     bool rtc_power_readable;
 } pad_snapshot;
-
-typedef struct {
-    uint32_t offset;
-    bool deep_sleep;
-    esp_image_metadata_t image;
-} image_attempt;
-
-static const uint8_t table_digest[KF_BOOT_DIGEST_SIZE] = KF_TABLE_DIGEST;
-static const uint8_t image_digest[KF_BOOT_DIGEST_SIZE] = KF_EXPECTED_IMAGE_DIGEST;
-
-void __attribute__((noreturn)) kf_start_verified_image(const esp_image_metadata_t *image);
 
 static void identify_reset(kf_boot_inputs *in)
 {
@@ -143,6 +159,7 @@ static void restore_buttons(const pad_snapshot *pads)
         }
     }
 }
+#endif
 
 static bool retained_reader(const bootloader_state_t *bs)
 {

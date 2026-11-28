@@ -57,7 +57,11 @@ set(KEYFERRY_WORKSPACE_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../..")
 set(KEYFERRY_PRIVATE_CONFIG_DIR "${CMAKE_BINARY_DIR}/private-config")
 
 include("${CMAKE_CURRENT_LIST_DIR}/../boards/load_board_profile.cmake")
+if(KEYFERRY_X4_SDK_WRITE_DISABLED AND NOT KEYFERRY_BOARD STREQUAL "x4_classic")
+    message(FATAL_ERROR "Use a separate build directory for other boards")
+endif()
 if(KEYFERRY_BOARD STREQUAL "x4_classic")
+    set(KEYFERRY_X4_SDK_WRITE_DISABLED ON CACHE INTERNAL "X4 Classic offline build")
     set(KEYFERRY_X4_PARTITION_TABLE
         "${CMAKE_CURRENT_LIST_DIR}/../../x4-classic/partitions-x4c-keyferry.csv"
         CACHE FILEPATH "X4 Classic partition derivative CSV")
@@ -191,6 +195,9 @@ elseif(NOT KEYFERRY_BLE_HID_SPIKE STREQUAL "off" AND
     )
 endif()
 
+if(KEYFERRY_X4_PARTITION_DEFAULTS)
+    include("${CMAKE_CURRENT_LIST_DIR}/../../x4-classic/deny_sdk_flash.cmake")
+endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 if(KEYFERRY_BOARD_HANDHELD)
     # COMPONENTS stands in for MINIMAL_BUILD: main, the handheld shell and their dependencies.
@@ -200,11 +207,22 @@ if(KEYFERRY_BOARD_HANDHELD)
     include("${CMAKE_CURRENT_LIST_DIR}/../cmake/handheld_usb_audio.cmake")
     keyferry_enable_handheld_usb_audio()  # the handheld's Microphone function
 elseif(KEYFERRY_X4_PARTITION_DEFAULTS)
+    keyferry_x4_guard_bootloader_subproject()
     set(COMPONENTS main esp_driver_spi espcoredump)
 else()
     idf_build_set_property(MINIMAL_BUILD ON)
 endif()
 project(keyferry_hil_endpoint)
+if(KEYFERRY_X4_PARTITION_DEFAULTS)
+    keyferry_x4_disable_sdk_flash()
+    if(NOT "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}" VERSION_EQUAL "6.0.3")
+        message(FATAL_ERROR "The X4 Classic app requires ESP-IDF v6.0.3")
+    endif()
+    if(NOT CONFIG_BOOTLOADER_RESERVE_RTC_SIZE EQUAL 16 OR
+       NOT CONFIG_BOOTLOADER_CUSTOM_RESERVE_RTC_SIZE EQUAL 0)
+        message(FATAL_ERROR "X4 Classic requires the 16-byte reader bootloader RTC reservation")
+    endif()
+endif()
 if(KEYFERRY_X4_PARTITION_DEFAULTS AND
    NOT CONFIG_PARTITION_TABLE_FILENAME STREQUAL KEYFERRY_X4_PARTITION_PATH)
     message(FATAL_ERROR "X4 Classic sdkconfig must use the requested partition table")

@@ -8,7 +8,6 @@
 enum { SECTOR_SIZE = 4096, STATE_OFFSET = 24, CRC_OFFSET = 28 };
 enum { NEW, PENDING, VALID, INVALID, ABORTED };
 enum { IMAGE_OK, IMAGE_ABSENT, IMAGE_SUBSTITUTED, IMAGE_INVALID, IMAGE_UNREADABLE };
-enum { READER_A, READER_B, NO_READER, NOT_ATTEMPTED };
 
 static const uint8_t expected_digest[KF_BOOT_DIGEST_SIZE] = {0x81, 0xa2, 0x35};
 // ESP-IDF CRC32-LE with seed UINT32_MAX over little-endian sequences 0 through 4.
@@ -21,12 +20,8 @@ static const uint32_t cold_chord = KF_POWER_MASK | KF_CONFIRM_MASK;
 typedef struct {
     uint8_t sectors[2][SECTOR_SIZE];
     unsigned image;
-    unsigned readers;
-    unsigned writes[2];
-    unsigned erases[2];
     unsigned loads;
     unsigned hashes;
-    unsigned reader_calls;
 } flash_model;
 
 static unsigned cases;
@@ -38,11 +33,6 @@ static void set32(uint8_t *dest, uint32_t value)
     for (unsigned i = 0; i < 4; ++i) {
         dest[i] = (uint8_t)(value >> (i * 8));
     }
-}
-
-static uint32_t get32(const uint8_t *src)
-{
-    return ((uint32_t)src[3] << 24) + ((uint32_t)src[2] << 16) + ((uint32_t)src[1] << 8) + src[0];
 }
 
 static void record(uint8_t *entry, uint32_t seq, uint32_t state, uint8_t label_fill)
@@ -59,7 +49,6 @@ static void reset_flash(flash_model *flash)
     memset(flash, 0, sizeof(*flash));
     memset(flash->sectors, 0xff, sizeof(flash->sectors));
     record(flash->sectors[0], 1, VALID, 0xff);
-    flash->readers = 3;
 }
 
 static kf_boot_inputs default_inputs(void)
@@ -98,78 +87,8 @@ static bool verify_image(void *context, uint32_t size)
     return flash->image == IMAGE_OK;
 }
 
-static bool crc_valid(const uint8_t *entry)
-{
-    uint32_t seq = get32(entry);
-    return seq < sizeof(sequence_crc) / sizeof(sequence_crc[0]) &&
-           get32(entry + CRC_OFFSET) == sequence_crc[seq];
-}
-
-static void reader_write(flash_model *flash, unsigned sector, uint32_t seq, uint32_t state)
-{
-    uint8_t entry[KF_OTA_RECORD_SIZE];
-    memcpy(entry, flash->sectors[sector], sizeof(entry));
-    if (seq != UINT32_MAX) {
-        record(entry, seq, state, 0xff);
-    } else {
-        set32(entry + STATE_OFFSET, state);
-    }
-    // One IDF record update is a sector erase followed by one record write.
-    flash->erases[sector]++;
-    memset(flash->sectors[sector], 0xff, SECTOR_SIZE);
-    flash->writes[sector]++;
-    memcpy(flash->sectors[sector], entry, sizeof(entry));
-}
-
-// Models the reference table's stock OTA write set, for the two reader slots only.
-static unsigned reader_boot(flash_model *flash, const kf_boot_inputs *in)
-{
-    ++flash->reader_calls;
-    if (!in->ota_readable) {
-        return NO_READER;
-    }
-    int active = -1;
-    bool both_invalid = true;
-    bool no_good_crc = true;
-    for (int i = 0; i < 2; ++i) {
-        const uint8_t *entry = flash->sectors[i];
-        uint32_t state = get32(entry + STATE_OFFSET);
-        if (in->rollback_enabled && state == PENDING) {
-            reader_write(flash, (unsigned)i, UINT32_MAX, ABORTED);
-            state = ABORTED;
-        }
-        bool invalid = get32(entry) == UINT32_MAX || state == INVALID || state == ABORTED;
-        both_invalid &= invalid;
-        if (crc_valid(entry)) {
-            no_good_crc = false;
-            if (!invalid &&
-                (active < 0 || get32(entry) > get32(flash->sectors[active]))) {
-                active = i;
-            }
-        }
-    }
-    unsigned slot = READER_A;
-    if (active >= 0) {
-        const uint8_t *entry = flash->sectors[active];
-        slot = (get32(entry) - 1) % 2;
-        if (in->rollback_enabled && get32(entry + STATE_OFFSET) == NEW) {
-            reader_write(flash, (unsigned)active, UINT32_MAX, PENDING);
-        }
-    }
-    if (!(flash->readers & (1u << slot))) {
-        slot ^= 1;
-    }
-    if (!(flash->readers & (1u << slot))) {
-        return NO_READER;
-    }
-    if (both_invalid && no_good_crc) {
-        reader_write(flash, 0, slot + 1, VALID);
-    }
-    return slot;
-}
-
-static void check(kf_boot_inputs in, flash_model flash, kf_boot_route route, unsigned slot,
-                  unsigned hashes, unsigned loads, unsigned writes0, unsigned writes1)
+static void check(kf_boot_inputs in, flash_model flash, kf_boot_route route,
+                  unsigned hashes, unsigned loads)
 {
     uint8_t before[2][SECTOR_SIZE];
     memcpy(before, flash.sectors, sizeof(before));
@@ -180,17 +99,6 @@ static void check(kf_boot_inputs in, flash_model flash, kf_boot_route route, uns
     assert(actual == route);
     assert(flash.hashes == hashes && flash.loads == loads);
     assert(memcmp(flash.sectors, before, sizeof(before)) == 0);
-    unsigned actual_slot = actual == KF_BOOT_READER ? reader_boot(&flash, &in) : NOT_ATTEMPTED;
-    assert(actual_slot == slot);
-    assert(flash.reader_calls == (unsigned)(actual == KF_BOOT_READER));
-    assert(flash.writes[0] == writes0 && flash.writes[1] == writes1);
-    assert(flash.erases[0] == writes0 && flash.erases[1] == writes1);
-    if (writes0 == 0) {
-        assert(memcmp(flash.sectors[0], before[0], SECTOR_SIZE) == 0);
-    }
-    if (writes1 == 0) {
-        assert(memcmp(flash.sectors[1], before[1], SECTOR_SIZE) == 0);
-    }
     ++cases;
     keyferry_cases += actual == KF_BOOT_KEYFERRY;
     fast_cases += actual == KF_BOOT_READER_FAST;
@@ -225,11 +133,11 @@ static void check_reset_and_buttons(void)
                         bool power_wake = reset == 5 && wake == KF_WAKE_EXT1_ONLY && mask == 1 &&
                                           (levels & 54) == 36;
                         if (rtc != KF_RTC_STUB_BYPASSED_LOADER && (cold || power_wake)) {
-                            check(in, flash, KF_BOOT_KEYFERRY, NOT_ATTEMPTED, 1, 1, 0, 0);
+                            check(in, flash, KF_BOOT_KEYFERRY, 1, 1);
                         } else if (reset == 5 && rtc == KF_RTC_READER_SLOT) {
-                            check(in, flash, KF_BOOT_READER_FAST, NOT_ATTEMPTED, 0, 0, 0, 0);
+                            check(in, flash, KF_BOOT_READER_FAST, 0, 0);
                         } else {
-                            check(in, flash, KF_BOOT_READER, READER_A, 0, 0, 0, 0);
+                            check(in, flash, KF_BOOT_READER, 0, 0);
                         }
                     }
                 }
@@ -240,7 +148,7 @@ static void check_reset_and_buttons(void)
         for (unsigned button = 0; button < 3; ++button) {
             kf_boot_inputs in = default_inputs();
             in.buttons[sample].readable &= ~bits[button];
-            check(in, flash, KF_BOOT_READER, READER_A, 0, 0, 0, 0);
+            check(in, flash, KF_BOOT_READER, 0, 0);
         }
     }
 }
@@ -261,11 +169,8 @@ static void check_ota(void)
                 for (unsigned rollback = 0; rollback < 2; ++rollback) {
                     in.rollback_enabled = rollback != 0;
                     bool reader_trial = state == PENDING || (state == NEW && rollback);
-                    unsigned writes = reader_trial && rollback;
-                    unsigned slot = rollback && state == PENDING ? target : 1 - target;
                     check(in, flash, reader_trial ? KF_BOOT_READER : KF_BOOT_KEYFERRY,
-                          reader_trial ? slot : NOT_ATTEMPTED, !reader_trial, !reader_trial,
-                          target == 0 ? writes : 0, target == 1 ? writes : 0);
+                          !reader_trial, !reader_trial);
                 }
             }
         }
@@ -273,85 +178,76 @@ static void check_ota(void)
     in.rollback_enabled = true;
     reset_flash(&flash);
     record(flash.sectors[1], 2, UINT32_MAX, 0xff);
-    check(in, flash, KF_BOOT_KEYFERRY, NOT_ATTEMPTED, 1, 1, 0, 0);
+    check(in, flash, KF_BOOT_KEYFERRY, 1, 1);
     record(flash.sectors[1], 1, VALID, 0xff);
-    check(in, flash, KF_BOOT_READER, READER_A, 0, 0, 0, 0);
+    check(in, flash, KF_BOOT_READER, 0, 0);
     record(flash.sectors[1], 2, 5, 0xff);
-    check(in, flash, KF_BOOT_READER, READER_B, 0, 0, 0, 0);
+    check(in, flash, KF_BOOT_READER, 0, 0);
     record(flash.sectors[1], 2, VALID, 0xff);
     flash.sectors[1][CRC_OFFSET] ^= 1;
-    check(in, flash, KF_BOOT_READER, READER_A, 0, 0, 0, 0);
+    check(in, flash, KF_BOOT_READER, 0, 0);
     set32(flash.sectors[1] + STATE_OFFSET, PENDING);
-    check(in, flash, KF_BOOT_READER, READER_A, 0, 0, 0, 1);
+    check(in, flash, KF_BOOT_READER, 0, 0);
     flash.sectors[0][CRC_OFFSET] ^= 1;
-    check(in, flash, KF_BOOT_READER, READER_A, 0, 0, 0, 1);
+    check(in, flash, KF_BOOT_READER, 0, 0);
     set32(flash.sectors[0] + STATE_OFFSET, INVALID);
-    check(in, flash, KF_BOOT_READER, READER_A, 0, 0, 1, 1);
+    check(in, flash, KF_BOOT_READER, 0, 0);
     memset(flash.sectors, 0xff, sizeof(flash.sectors));
-    check(in, flash, KF_BOOT_READER, READER_A, 0, 0, 1, 0);
-    flash.readers = 2;
-    check(in, flash, KF_BOOT_READER, READER_B, 0, 0, 1, 0);
-    flash.readers = 0;
-    check(in, flash, KF_BOOT_READER, NO_READER, 0, 0, 0, 0);
+    check(in, flash, KF_BOOT_READER, 0, 0);
     in.ota_readable = false;
-    check(in, flash, KF_BOOT_READER, NO_READER, 0, 0, 0, 0);
+    check(in, flash, KF_BOOT_READER, 0, 0);
 
     reset_flash(&flash);
     in.ota_readable = true;
     record(flash.sectors[0], 1, PENDING, 0xff);
     record(flash.sectors[1], 2, PENDING, 0xff);
-    check(in, flash, KF_BOOT_READER, READER_A, 0, 0, 1, 1);
+    check(in, flash, KF_BOOT_READER, 0, 0);
     record(flash.sectors[1], 2, NEW, 0xff);
-    check(in, flash, KF_BOOT_READER, READER_B, 0, 0, 1, 1);
+    check(in, flash, KF_BOOT_READER, 0, 0);
     record(flash.sectors[0], 1, NEW, 0xff);
     record(flash.sectors[1], 2, VALID, 0xff);
-    check(in, flash, KF_BOOT_KEYFERRY, NOT_ATTEMPTED, 1, 1, 0, 0);
+    check(in, flash, KF_BOOT_KEYFERRY, 1, 1);
 
     reset_flash(&flash);
     record(flash.sectors[0], 0, VALID, 0xff);
-    check(in, flash, KF_BOOT_READER, READER_B, 0, 0, 0, 0);
+    check(in, flash, KF_BOOT_READER, 0, 0);
 }
 
 static void check_install_and_recovery(void)
 {
     flash_model flash;
     reset_flash(&flash);
-    for (unsigned readers = 0; readers < 4; ++readers) {
-        for (unsigned image = IMAGE_OK; image <= IMAGE_UNREADABLE; ++image) {
-            for (unsigned layout = 0; layout < 6; ++layout) {
-                kf_boot_inputs in = default_inputs();
-                in.reset = KF_RESET_DEEP_SLEEP;
-                in.wake = KF_WAKE_EXT1_ONLY;
-                in.ext1_gpio_mask = KF_POWER_MASK;
-                in.rtc = KF_RTC_READER_SLOT;
-                flash.readers = readers;
-                flash.image = image;
-                switch (layout) {
-                case 1: in.keyferry_present = false; break;
-                case 2: in.table_recognized = false; break;
-                case 3: in.keyferry_offset = 0x7f0000; break;
-                case 4: in.keyferry_size = UINT32_MAX; break;
-                case 5: in.expected_digest = NULL; break;
-                }
-                bool try_hash = layout == 0;
-                bool try_load = try_hash && (image == IMAGE_OK || image == IMAGE_INVALID);
-                bool selected = try_load && image == IMAGE_OK;
-                unsigned reader = readers == 0 ? NO_READER : readers == 2 ? READER_B : READER_A;
-                check(in, flash, selected ? KF_BOOT_KEYFERRY : KF_BOOT_READER,
-                      selected ? NOT_ATTEMPTED : reader, try_hash, try_load, 0, 0);
+    for (unsigned image = IMAGE_OK; image <= IMAGE_UNREADABLE; ++image) {
+        for (unsigned layout = 0; layout < 6; ++layout) {
+            kf_boot_inputs in = default_inputs();
+            in.reset = KF_RESET_DEEP_SLEEP;
+            in.wake = KF_WAKE_EXT1_ONLY;
+            in.ext1_gpio_mask = KF_POWER_MASK;
+            in.rtc = KF_RTC_READER_SLOT;
+            flash.image = image;
+            switch (layout) {
+            case 1: in.keyferry_present = false; break;
+            case 2: in.table_recognized = false; break;
+            case 3: in.keyferry_offset = 0x7f0000; break;
+            case 4: in.keyferry_size = UINT32_MAX; break;
+            case 5: in.expected_digest = NULL; break;
             }
+            bool try_hash = layout == 0;
+            bool try_load = try_hash && (image == IMAGE_OK || image == IMAGE_INVALID);
+            bool selected = try_load && image == IMAGE_OK;
+
+            check(in, flash, selected ? KF_BOOT_KEYFERRY : KF_BOOT_READER, try_hash, try_load);
         }
     }
     kf_boot_inputs in = default_inputs();
     in.expected_image_size = KF_KEYFERRY_SIZE + 1;
     reset_flash(&flash);
-    check(in, flash, KF_BOOT_READER, READER_A, 0, 0, 0, 0);
+    check(in, flash, KF_BOOT_READER, 0, 0);
     in.expected_image_size = 0;
-    check(in, flash, KF_BOOT_READER, READER_A, 0, 0, 0, 0);
+    check(in, flash, KF_BOOT_READER, 0, 0);
     in = default_inputs();
     in.buttons[0].down = in.buttons[1].down = KF_CONFIRM_MASK;
-    flash.readers = 0;
-    check(in, flash, KF_BOOT_READER, NO_READER, 0, 0, 0, 0);
+    check(in, flash, KF_BOOT_READER, 0, 0);
 }
 
 static unsigned nibble(char digit)

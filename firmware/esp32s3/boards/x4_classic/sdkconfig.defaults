@@ -9,6 +9,11 @@ CONFIG_SPIRAM_USE_CAPS_ALLOC=y
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 CONFIG_TINYUSB_HID_COUNT=3
 
+# Match the reader/selector RTC layout without enabling validation skips or
+# allocating application-owned bytes in the bootloader record.
+CONFIG_BOOTLOADER_CUSTOM_RESERVE_RTC=y
+CONFIG_BOOTLOADER_CUSTOM_RESERVE_RTC_SIZE=0x0
+
 # Wi-Fi credentials are read from the Keyferry config slots. Wi-Fi driver
 # state, PHY calibration, and inactive Bluetooth bond storage are transient.
 # CONFIG_ESP_WIFI_NVS_ENABLED is not set

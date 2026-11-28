@@ -29,6 +29,10 @@ python scripts/check.py --x4c-loader
 
 The build produces `bootloader/bootloader.bin` and `partition_table/partition-table.bin` under `build/x4c-loader`. To enable Keyferry selection, add `-D KF_X4C_APP_IMAGE=/absolute/path/to/keyferry.bin` before the build targets. Supply the exact Keyferry app binary for the installation. The app slot holds up to 2 MiB. Rebuild the loader when the bound app changes. Without a bound app, the loader starts CrossPoint.
 
+Both X4 Classic SDK projects disable device-write targets. Use a verified X4 Classic install or restore package with a write plan for the inspected device. The SDK flash manifests omit all write destinations.
+
+The production dispatch check uses the pinned SDK sources. Set `KEYFERRY_X4_LOADER_IDF` to the ESP-IDF v5.5.5 checkout if it lives outside `.tools/esp-idf-v5.5.5`. Keep CMake and a native C compiler on PATH.
+
 ## Limits
 
 This bootloader and partition table require validation and a recoverable backup on the exact device before installation. Replacing just the bootloader with a stock bootloader while keeping the Keyferry table is unsupported. The apps share the same flash trust boundary, so the reader can access Keyferry data. Board-level wake behavior and boot timing still require hardware qualification.

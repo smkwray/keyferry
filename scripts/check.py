@@ -576,7 +576,7 @@ def run_cpp_check(compiler: str) -> None:
             run(arguments, cwd=tmp)
 
 
-def run_x4c_check(compiler: str | None) -> None:
+def run_x4c_check(compiler: str | None, *, require_sdk: bool = False) -> None:
     tests = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_x4c*.py"]
     if not compiler:
         print("SKIP: no compiler found for the X4 Classic boot selector")
@@ -598,6 +598,36 @@ def run_x4c_check(compiler: str | None) -> None:
         run([str(executable)], cwd=tmp)
         run(tests, env=os.environ | {"KEYFERRY_X4C_SELECTOR": str(executable)})
 
+        idf = Path(os.environ.get("KEYFERRY_X4_LOADER_IDF", ROOT / ".tools/esp-idf-v5.5.5"))
+        cmake = shutil.which("cmake")
+        if not idf.is_dir() or not cmake:
+            message = "X4 production dispatch requires cmake and the pinned KEYFERRY_X4_LOADER_IDF"
+            if require_sdk:
+                raise SystemExit(message)
+            print(f"SKIP: {message}")
+            return
+        patched = tmp / "bootloader_utility.c"
+        run([cmake, f"-Didf_path={idf.as_posix()}", f"-Dhost_output={patched.as_posix()}",
+             "-P", str(selector / "patch_utility.cmake")], cwd=tmp)
+        run([sys.executable, str(ROOT / "scripts/check_x4c_partitions.py"),
+             "--table", str(loader.parent / "partitions-x4c-keyferry.csv"),
+             "--header", str(tmp / "kf_table.h")], cwd=tmp)
+        includes = [selector, loader / "test", tmp]
+        units = [selector / "bootloader_start.c", selector / "kf_boot_select.c",
+                 patched, loader / "test/boot_dispatch_test.c"]
+        executable = tmp / ("boot-dispatch-test.exe" if sys.platform == "win32" else "boot-dispatch-test")
+        if Path(compiler).name.lower() in {"cl", "cl.exe"}:
+            command = [compiler, "/nologo", "/std:c11", "/W3", "/WX", "/DKF_BOOT_HOST_TEST",
+                       *(f"/I{path}" for path in includes), *(str(unit) for unit in units),
+                       f"/Fe:{executable}"]
+        else:
+            command = [compiler, "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                       "-Wno-unused-parameter", "-DKF_BOOT_HOST_TEST",
+                       *(f"-I{path}" for path in includes), *(str(unit) for unit in units),
+                       "-o", str(executable)]
+        run(command, cwd=tmp)
+        run([str(executable)], cwd=tmp)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -610,7 +640,7 @@ def main() -> None:
     if args.x4c_loader:
         if not compiler:
             parser.error("--x4c-loader requires a C compiler")
-        run_x4c_check(compiler)
+        run_x4c_check(compiler, require_sdk=True)
         return
 
     run([sys.executable, "scripts/check_process_spawns.py"])
