@@ -6,6 +6,20 @@ The selector uses the CrossPoint reference flash layout and keeps both reader OT
 
 ## Build
 
+On Windows with the pinned ESP-IDF v6.0.3 and v5.5.5 environments installed, run this
+from a clean checkout in PowerShell 7 to build the offline package.
+
+```powershell
+python scripts/build_governor.py pwsh -NoProfile -File scripts/build_x4c_package.ps1
+```
+
+Use `-ToolchainRoot` when the toolchains live under another checkout's `.tools`
+directory. The package in `build/x4c-package/<commit>/` contains the board-5
+resource-only app, its bound loader, the partition table, and a manifest with the
+image hashes and offsets. The resource-only app uses fixture credentials.
+
+### Loader only
+
 Activate the ESP-IDF **v5.5.5** environment and run from the repository root.
 
 ```text

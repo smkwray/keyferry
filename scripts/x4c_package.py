@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from check_x4c_partitions import TABLE, TABLE_SIZE, check, read_csv
+from .check_x4c_partitions import TABLE, TABLE_SIZE, check, read_csv
 
 SCHEMA = "keyferry.x4c-package.v1"
 ARTIFACTS = {

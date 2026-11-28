@@ -12,11 +12,17 @@ Push-Location $repo
 try {
     if ($Stage) {
         $version = if ($Stage -eq 'app') { '6.0.3' } else { '5.5.5' }
+        $expectedIdf = if ($Stage -eq 'app') {
+            (Get-Content -Raw -LiteralPath 'firmware/esp32s3/IDF_VERSION' | ConvertFrom-StringData).commit
+        } else {
+            'b774170ff46c393eeb5e495ea37936038d3f4f4f'
+        }
         . (Join-Path $PSScriptRoot 'idf_env.ps1') -ToolchainRoot $ToolchainRoot -IdfVersion $version -NoCcache
         if ((idf.py --version | Select-Object -Last 1) -notmatch "^ESP-IDF v$([regex]::Escape($version))(?:-dirty)?$") {
             throw "Unexpected ESP-IDF version for $Stage."
         }
         $idfCommit = (git -C $env:IDF_PATH rev-parse HEAD).Trim()
+        if ($idfCommit -ne $expectedIdf) { throw "ESP-IDF revision does not match the $Stage pin." }
         $compiler = (xtensa-esp32s3-elf-gcc --version | Select-Object -First 1)
         $toolchain = @{ esp_idf = $version; idf_commit = $idfCommit; compiler = $compiler }
         $toolchain | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Scratch "$Stage-tools.json")
@@ -38,6 +44,7 @@ try {
         throw 'Build from a clean checkout so the manifest identifies its source.'
     }
     $env:SOURCE_DATE_EPOCH = (git show -s --format=%ct HEAD).Trim()
+    $env:PYTHONDONTWRITEBYTECODE = '1'
     python (Join-Path $PSScriptRoot 'build_governor.py') --probe
     if ($LASTEXITCODE -ne 0) {
         throw 'Run this command through scripts/build_governor.py.'
@@ -53,7 +60,7 @@ try {
         }
         $publish = Join-Path $scratchDir 'package'
         New-Item -ItemType Directory -Path $publish | Out-Null
-        python scripts/x4c_package.py $scratchDir $publish $commit
+        python -m scripts.x4c_package $scratchDir $publish $commit
         if ((git rev-parse HEAD).Trim() -ne $commit -or (git status --porcelain --untracked-files=normal)) {
             throw 'Checkout changed during the build.'
         }
@@ -64,7 +71,7 @@ try {
             [IO.Directory]::Move($publish, $output)
         } catch [IO.IOException] {
             if (-not (Test-Path -LiteralPath $output -PathType Container)) { throw }
-            python scripts/x4c_package.py --compare $publish $output
+            python -m scripts.x4c_package --compare $publish $output
         }
         Write-Output "X4 Classic package: $output"
     } finally {
