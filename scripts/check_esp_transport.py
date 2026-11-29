@@ -323,9 +323,8 @@ def source_checks() -> None:
             "KEYFERRY_HIL_PRIVATE_CONFIG",
             "class HilRuntime",
             "CommandExecutor command_",
-            "tud_hid_report",
-            "tud_hid_report_complete_cb",
-            "tud_hid_report_failed_cb",
+            '#include "hil_usb_runtime.inc"',
+            '#include "hil_usb_callbacks.inc"',
             "TUD_HID_INOUT_DESCRIPTOR",
             "TUD_HID_REPORT_DESC_GENERIC_INOUT",
             "kProvisioningHidInstance",
@@ -360,6 +359,10 @@ def source_checks() -> None:
     require_tokens(
         PROJECT / "main" / "hil_usb_runtime.inc",
         ("HeldKeyDeadlineFired", "tud_hid_n_report", "usb_transfer_.pending", "DisarmComplete"),
+    )
+    require_tokens(
+        PROJECT / "main" / "hil_usb_callbacks.inc",
+        ("tud_hid_report_complete_cb", "tud_hid_report_failed_cb"),
     )
     ble_hid_source = ROOT / (
         "firmware/esp32s3/components/kf_ble_hid/src/"
@@ -470,12 +473,14 @@ def source_checks() -> None:
     ):
         if token not in main_source:
             fail(f"HIL boot configuration path is missing {token}")
+    usb_sources = "\n".join((PROJECT / "main" / name).read_text(encoding="utf-8")
+                            for name in ("app_main.cpp", "hil_usb_runtime.inc", "hil_usb_callbacks.inc"))
     for forbidden in ("tud_hid_ready()", "tud_hid_report("):
-        if forbidden in main_source:
+        if forbidden in usb_sources:
             fail(f"multi-instance HIL source uses instance-0 shorthand: {forbidden}")
     # The bridge has no serial channel; only the handheld's Messages function presents one.
     for forbidden in ("tud_cdc", "tinyusb_cdcacm", "TUD_CDC_DESCRIPTOR"):
-        if forbidden in main_source:
+        if forbidden in usb_sources:
             fail(f"bridge source uses a USB serial port: {forbidden}")
     if 'xTaskCreate(TransportTask, "kf-transport", 12288,' in main_source:
         fail("roaming peer admission regained its unsafe 12 KiB transport stack")

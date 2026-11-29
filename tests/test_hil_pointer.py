@@ -204,10 +204,13 @@ class UsbIdentityTests(unittest.TestCase):
             ("keyferry::usb_identity::kProduct,", '"keyferry owner device",'),
             ("kSerialDescriptor.data(),", '"GENERIC-SERIAL",'),
             ("0123456789ABCDEF", "0123456789abcdef"),
-            ("BuildSerialDescriptor(keyferry::hil_private::kDeviceId);", "BuildSerialDescriptor({});"),
+            ("? provisioning_device_id", "? std::array<std::uint8_t, 16>{}"),
+            (": keyferry::hil_private::kDeviceId);", ": std::array<std::uint8_t, 16>{});"),
         ):
-            with self.subTest(old=old), self.assertRaises(SystemExit):
-                check_usb_identity(self.source.replace(old, new))
+            with self.subTest(old=old):
+                self.assertIn(old, self.source)
+                with self.assertRaises(SystemExit):
+                    check_usb_identity(self.source.replace(old, new))
 
     def test_compiled_names_are_required(self):
         from check_hil_mouse import check_usb_identity

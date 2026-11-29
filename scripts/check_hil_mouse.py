@@ -51,9 +51,11 @@ def check_usb_identity(app: str, image: bytes | None = None) -> None:
     }'''
     if serial is None or re.sub(r"\s+", "", serial[0]) != re.sub(r"\s+", "", expected):
         fail("USB serial must remain the 32 uppercase hex digits of the device ID")
+    if not re.search(r"BuildSerialDescriptor\(kX4StorageProvisioning\s*\?\s*"
+                     r"provisioning_device_id\s*:\s*keyferry::hil_private::kDeviceId\);", app):
+        fail("USB serial must select the provisioned X4 ID or the compiled board ID")
     require(app, (
         "static std::array<char, 33> kSerialDescriptor{};",
-        "BuildSerialDescriptor(keyferry::hil_private::kDeviceId);",
         "constexpr std::uint16_t kInputDeviceRevision = 0x0101;",
         "std::memcpy(vendor, keyferry::usb_identity::kInquiryVendor, 8);",
         "std::memcpy(product, keyferry::usb_identity::kInquiryProduct, 16);",
@@ -80,7 +82,7 @@ def require(text: str, tokens: tuple[str, ...], surface: str) -> None:
 
 def hil_usb_sources() -> str:
     return "\n".join(APP.with_name(name).read_text(encoding="utf-8")
-                     for name in (APP.name, "hil_usb_runtime.inc", "usb_attachment.h"))
+                     for name in (APP.name, "hil_usb_runtime.inc", "hil_usb_callbacks.inc", "usb_attachment.h"))
 
 
 def main() -> int:
