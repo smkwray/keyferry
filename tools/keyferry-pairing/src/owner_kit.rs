@@ -691,6 +691,45 @@ pub fn expand_installation_with_device(
         route_proof_secret: new_route_secret,
         grant_json: encode_grant(&new_grant)?,
     });
+    Ok(installation_generation(existing, devices))
+}
+
+pub fn without_device(
+    credentials: &InstallationCredentialSet,
+    device_id: [u8; 16],
+) -> Result<ExpandedInstallationV3, OwnerKitError> {
+    let existing = credentials
+        .get(device_id)
+        .ok_or(OwnerKitError::InvalidAuthority)?;
+    if credentials.len() < 2 {
+        return Err(OwnerKitError::InvalidAuthority);
+    }
+    let devices = credentials
+        .iter()
+        .filter(|grant| grant.device_id() != device_id)
+        .map(|grant| {
+            let bytes = grant
+                .device_grant_json()
+                .ok_or(OwnerKitError::InvalidAuthority)?;
+            let signed: DeviceGrantV1 =
+                serde_json::from_slice(bytes).map_err(|_| OwnerKitError::InvalidAuthority)?;
+            Ok(IssuedDeviceGrantV1 {
+                device_id: grant.device_id(),
+                authority_epoch: signed.authority_epoch,
+                device_server_certificate_der: grant.device_server_certificate_der().to_vec(),
+                device_link_secret: grant.device_link_secret(),
+                route_proof_secret: grant.route_proof_secret(),
+                grant_json: bytes.to_vec(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(installation_generation(existing, devices))
+}
+
+fn installation_generation(
+    existing: &keyferry_gateway::InstallationCredentials,
+    mut devices: Vec<IssuedDeviceGrantV1>,
+) -> ExpandedInstallationV3 {
     devices.sort_unstable_by_key(|device| device.device_id);
     let manifest = InstallationManifestV3 {
         schema_version: OWNER_KIT_SCHEMA_VERSION_V3,
@@ -704,7 +743,7 @@ pub fn expand_installation_with_device(
             })
             .collect(),
     };
-    Ok(ExpandedInstallationV3 {
+    ExpandedInstallationV3 {
         manifest,
         owner_id: existing.owner_id(),
         installation_id: existing.installation_id(),
@@ -714,7 +753,7 @@ pub fn expand_installation_with_device(
         desktop_server_certificate_der: existing.desktop_server_certificate_der().to_vec(),
         desktop_client_certificate_der: existing.desktop_client_certificate_der().to_vec(),
         devices,
-    })
+    }
 }
 
 fn encode_grant(grant: &DeviceGrantV1) -> Result<Vec<u8>, OwnerKitError> {

@@ -2,12 +2,13 @@
 set -eu
 
 usage() {
-    echo "usage: install_unix_controller.sh --controller Keyferry.app [--installation DIRECTORY] [--lan-interface NAME|auto]... [--bluetooth off|auto] --mode Plan|Apply|Verify" >&2
+    echo "usage: install_unix_controller.sh --controller Keyferry.app [--installation DIRECTORY] [--revoke-device UUID] [--lan-interface NAME|auto]... [--bluetooth off|auto] --mode Plan|Apply|Verify" >&2
     exit 2
 }
 
 controller=
 installation=
+revoke_device=
 mode=Plan
 lan_interfaces=
 lan_arguments=
@@ -19,6 +20,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --controller) [ "$#" -ge 2 ] || usage; controller=$2; shift 2 ;;
         --installation) [ "$#" -ge 2 ] || usage; installation=$2; shift 2 ;;
+        --revoke-device) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; revoke_device=$2; shift 2 ;;
         --lan-interface)
             [ "$#" -ge 2 ] || usage
             lan_explicit=true
@@ -45,7 +47,7 @@ done
 [ -n "$controller" ] || usage
 # Program-only refreshes preserve the existing transport choices unless explicitly changed.
 existing_agent="$HOME/Library/LaunchAgents/io.github.smkwray.keyferryd.plist"
-if [ -z "$installation" ] && [ -f "$existing_agent" ]; then
+if { [ -z "$installation" ] || [ -n "$revoke_device" ]; } && [ -f "$existing_agent" ]; then
     old_lan=
     old_bluetooth=
     index=0
@@ -144,6 +146,13 @@ if [ -n "$installation" ]; then
         echo "installation credentials must not contain links" >&2
         exit 1
     }
+fi
+if [ -n "$revoke_device" ]; then
+    [ -n "$installation" ] && [ -d "$installed_installation" ] || usage
+    if [ "$mode" = Plan ]; then
+        "$source_pairing" validate-installation-revocation --existing "$installed_installation" \
+            --candidate "$installation" --device "$revoke_device" >/dev/null
+    fi
 fi
 
 if command -v shasum >/dev/null 2>&1; then
@@ -297,16 +306,6 @@ lsof_command=$(command -v lsof || true)
 }
 
 if [ "$mode" = Apply ]; then
-    if [ -n "$installation" ] && [ -d "$installed_installation" ] &&
-       [ "$(tree_hash "$installed_installation")" != "$installation_hash" ]; then
-        # Only a validated expansion of this computer's own identity may replace it.
-        "$source_pairing" validate-installation-upgrade             --existing "$installed_installation" --candidate "$installation" >/dev/null || {
-            echo "installed identity differs; refusing to replace this computer's authority" >&2
-            exit 1
-        }
-        credential_upgrade=true
-    fi
-
     install_parent="$HOME/Applications"
     rollback="$install_parent/.Keyferry.app.previous"
     [ "$installed_app" = "$HOME/Applications/Keyferry.app" ] || exit 90
@@ -320,6 +319,20 @@ if [ "$mode" = Apply ]; then
         exit 1
     fi
     lock_owned=true
+    if [ -n "$revoke_device" ]; then
+        "$source_pairing" validate-installation-revocation --existing "$installed_installation" \
+            --candidate "$installation" --device "$revoke_device" >/dev/null
+        credential_upgrade=true
+    elif [ -n "$installation" ] && [ -d "$installed_installation" ] &&
+       [ "$(tree_hash "$installed_installation")" != "$installation_hash" ]; then
+        # Only a validated expansion of this computer's own identity may replace it.
+        "$source_pairing" validate-installation-upgrade             --existing "$installed_installation" --candidate "$installation" >/dev/null || {
+            echo "installed identity differs; refusing to replace this computer's authority" >&2
+            exit 1
+        }
+        credential_upgrade=true
+    fi
+
     stage=$(mktemp -d "$install_parent/.keyferry-install.XXXXXX")
     ditto "$controller" "$stage/Keyferry.app"
     codesign --verify --deep --strict "$stage/Keyferry.app"
@@ -371,6 +384,7 @@ if [ "$mode" = Apply ]; then
     elif [ "$credential_upgrade" = true ]; then
         credential_stage=$(mktemp -d "$state_root/.installation.XXXXXX")
         ditto "$installation" "$credential_stage/installation"
+        [ "$(tree_hash "$credential_stage/installation")" = "$installation_hash" ] || exit 1
         credential_backup="$state_root/.installation.previous.$$"
         mv -- "$installed_installation" "$credential_backup"
         mv -- "$credential_stage/installation" "$installed_installation"

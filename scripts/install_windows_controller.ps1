@@ -9,6 +9,8 @@ param(
     [string]$CliExecutable,
     # Omit to install the programs only; the app then authorizes this computer.
     [string]$InstallationDirectory,
+    [ValidatePattern('^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$')]
+    [string]$RevokeDevice,
     [string[]]$LanInterface = @(),
     # On by default; off makes the controller Wi-Fi/Tailscale-only.
     [ValidateSet('off', 'auto')]
@@ -33,7 +35,11 @@ $shortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Ke
 $currentAccount = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 # A program-only refresh preserves the installed transport selection unless explicitly changed.
-if ([string]::IsNullOrWhiteSpace($InstallationDirectory)) {
+if ($RevokeDevice -and ([string]::IsNullOrWhiteSpace($InstallationDirectory) -or
+        -not (Test-Path -LiteralPath $installedInstallation -PathType Container))) {
+    throw 'Device revocation requires both an installed and a candidate credential generation.'
+}
+if ([string]::IsNullOrWhiteSpace($InstallationDirectory) -or $RevokeDevice) {
     $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($null -ne $existingTask) {
         $existingActions = @($existingTask.Actions)
@@ -350,6 +356,11 @@ if (-not $programOnly) {
     if ($LASTEXITCODE -ne 0) {
         throw 'Installation credential validation failed.'
     }
+    if ($RevokeDevice -and $Mode -eq 'Plan') {
+        & $sourcePairing validate-installation-revocation --existing $installedInstallation `
+            --candidate $sourceInstallation --device $RevokeDevice | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Device revocation validation failed.' }
+    }
 }
 
 $controllerHash = (Get-FileHash -LiteralPath $sourceController -Algorithm SHA256).Hash
@@ -403,7 +414,11 @@ $hadInstallation = $false
 $hadShortcut = $false
 try {
 if ($Mode -eq 'Apply') {
-    if (-not $programOnly -and (Test-Path -LiteralPath $installedInstallation) -and
+    if ($RevokeDevice) {
+        & $sourcePairing validate-installation-revocation --existing $installedInstallation `
+            --candidate $sourceInstallation --device $RevokeDevice | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Device revocation validation failed.' }
+    } elseif (-not $programOnly -and (Test-Path -LiteralPath $installedInstallation) -and
         (Get-TreeHash $installedInstallation) -cne $sourceInstallationHash) {
         & $sourcePairing validate-installation-upgrade `
             --existing $installedInstallation --candidate $sourceInstallation | Out-Null

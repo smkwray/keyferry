@@ -4339,6 +4339,26 @@ pub(crate) mod tests {
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
+        respond_on_name_with_identity(
+            stream,
+            credentials,
+            link_secret,
+            server_name,
+            send_identity.then(firmware_identity_payload),
+        )
+        .await
+    }
+
+    async fn respond_on_name_with_identity<IO>(
+        stream: IO,
+        credentials: &TlsCredentials,
+        link_secret: &[u8; 32],
+        server_name: &str,
+        identity: Option<Vec<u8>>,
+    ) -> (tokio_rustls::client::TlsStream<IO>, Frame)
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
         let connector = pinned_connector(credentials, credentials.identity().certificate_der());
         let mut stream = connector
             .connect(
@@ -4376,7 +4396,8 @@ pub(crate) mod tests {
         );
         let capabilities =
             u32::from_le_bytes(ready.payload[18..22].try_into().expect("capabilities"));
-        if send_identity && capabilities & keyferry_protocol::capability::FIRMWARE_IDENTITY_V1 != 0
+        if let Some(identity) = identity
+            .filter(|_| capabilities & keyferry_protocol::capability::FIRMWARE_IDENTITY_V1 != 0)
         {
             assert_ne!(
                 capabilities & keyferry_protocol::capability::USB_FILE_HANDOFF_V1,
@@ -4388,11 +4409,7 @@ pub(crate) mod tests {
             );
             send_frame(
                 &mut stream,
-                Frame::v1(
-                    keyferry_protocol::message::CAPABILITIES,
-                    1,
-                    firmware_identity_payload(),
-                ),
+                Frame::v1(keyferry_protocol::message::CAPABILITIES, 1, identity),
             )
             .await
             .expect("send firmware identity");
@@ -6490,6 +6507,98 @@ pub(crate) mod tests {
         .expect("session ready");
         serving.abort();
         fs::remove_dir_all(root).expect("remove installation root");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the synthetic installation generations from the X4 provisioning check"]
+    async fn revoked_x4_grant_cannot_authenticate_and_other_stick_still_works() {
+        use keyferry_protocol::firmware_identity::BOARD_X4_CLASSIC;
+        let before = InstallationTlsSecretSet::load(PathBuf::from(
+            std::env::var_os("KEYFERRY_X4C_BEFORE").unwrap(),
+        ))
+        .unwrap();
+        let after = InstallationTlsSecretSet::load(PathBuf::from(
+            std::env::var_os("KEYFERRY_X4C_AFTER").unwrap(),
+        ))
+        .unwrap();
+        let x4_id = *uuid::Uuid::parse_str(&std::env::var("KEYFERRY_X4C_DEVICE").unwrap())
+            .unwrap()
+            .as_bytes();
+        assert_eq!(before.len(), 2);
+        assert_eq!(after.len(), 1);
+        let x4 = before
+            .iter()
+            .find(|store| store.device_id() == x4_id)
+            .unwrap();
+        let survivor = after.iter().next().unwrap();
+        assert_ne!(survivor.device_id(), x4_id);
+        let x4_secret = x4.load_link_secret(x4_id).unwrap();
+        let x4_credentials =
+            TlsCredentials::new(x4.load_or_create_host_identity().unwrap(), x4_id, x4_secret);
+        let old_transports = before.transports().unwrap();
+        let old_router = MultiTlsRouter::new(&before, old_transports.clone()).unwrap();
+        let (host, stick) = duplex(8192);
+        let mut identity = firmware_identity_payload();
+        identity[40..44].copy_from_slice(&BOARD_X4_CLASSIC.to_le_bytes());
+        let (accepted, _stick) = tokio::join!(
+            old_router.accept_stream_on(host, TlsLinkPath::Wifi),
+            respond_on_name_with_identity(
+                stick,
+                &x4_credentials,
+                &x4_secret,
+                x4.device_server_name(),
+                Some(identity)
+            ),
+        );
+        assert_eq!(accepted.unwrap(), x4_id);
+        assert_eq!(
+            old_transports
+                .iter()
+                .find(|transport| transport.device_id() == x4_id)
+                .unwrap()
+                .session_snapshot()
+                .unwrap()
+                .firmware_identity
+                .unwrap()
+                .board_compatibility_id,
+            BOARD_X4_CLASSIC
+        );
+
+        let router = MultiTlsRouter::new(&after, after.transports().unwrap()).unwrap();
+        let (host, stick) = duplex(8192);
+        let (refused, client) = tokio::join!(
+            router.accept_stream_on(host, TlsLinkPath::Wifi),
+            pinned_connector(&x4_credentials, x4_credentials.identity().certificate_der()).connect(
+                ServerName::try_from(x4.device_server_name().to_owned()).unwrap(),
+                stick
+            ),
+        );
+        assert!(matches!(refused, Err(TlsTransportError::Tls(_))));
+        assert!(client.is_err());
+
+        let device_id = survivor.device_id();
+        let secret = survivor.load_link_secret(device_id).unwrap();
+        let credentials = TlsCredentials::new(
+            survivor.load_or_create_host_identity().unwrap(),
+            device_id,
+            secret,
+        );
+        let (host, stick) = duplex(8192);
+        let (accepted, (_stream, ready)) = tokio::join!(
+            router.accept_stream_on(host, TlsLinkPath::Wifi),
+            respond_on_name(
+                stick,
+                &credentials,
+                &secret,
+                true,
+                survivor.device_server_name()
+            ),
+        );
+        assert_eq!(accepted.unwrap(), device_id);
+        assert_eq!(
+            ready.message_type,
+            keyferry_protocol::message::SESSION_READY
+        );
     }
 
     #[tokio::test]

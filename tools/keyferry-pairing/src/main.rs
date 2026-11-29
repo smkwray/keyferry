@@ -504,9 +504,25 @@ fn run(
             writeln!(output, "installation credential expansion valid")
                 .map_err(|_| "could not write status")
         }
+        Some("revoke-device-from-installation")
+            if args.len() == 7 && args[1] == "--device" && args[3] == "--installation"
+                && args[5] == "--output" =>
+        {
+            revoke_device_from_installation(
+                Path::new(&args[4]), parse_uuid(&args[2])?, Path::new(&args[6]),
+            )
+        }
+        Some("validate-installation-revocation")
+            if args.len() == 7 && args[1] == "--existing" && args[3] == "--candidate"
+                && args[5] == "--device" =>
+        {
+            validate_installation_revocation(
+                Path::new(&args[2]), Path::new(&args[4]), parse_uuid(&args[6])?,
+            )
+        }
         Some("--help" | "-h" | "help") => writeln!(
             output,
-            "keyferry-pairing [--bundle PATH] COMMAND\n  create --host-address IP --host-port PORT\n  set-wifi [--replace]  (reads one JSON object from stdin)\n  initialize-recovery\n  validate\n  materialize  (output directory from KEYFERRY_PAIRING_OUTPUT_DIR)\n  status\n  provision\n  migrate-roaming --owner-kit PATH  (reads a passphrase on stdin)\n  update-roaming --owner-kit PATH [--device UUID] --policy PATH  (reads a passphrase on stdin)\n  recover-initial-roaming-policy --owner-kit PATH [--device UUID] --output PATH  (reads a passphrase on stdin)\n  save-roaming-policy --output PATH [--replace]  (reads complete policy JSON)\n  create-owner-kit --output PATH  (reads and confirms a passphrase on stdin)\n  add-owner-device --owner-kit PATH  (reads a passphrase; adds one generated authority)\n  list-owner-devices --owner-kit PATH  (reads a passphrase; returns device identifiers only)\n  issue-installation --owner-kit PATH [--device UUID] --output DIRECTORY  (reads a passphrase on stdin)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --output DIR  (one stdin passphrase; offline mint+grant+header)\n  grant-device-to-installation --owner-kit PATH --device UUID --installation DIR --output DIR\n  materialize-device-bootstrap --owner-kit PATH --device UUID --installation DIR --network-bundle DIR --output DIR\n  change-owner-kit-passphrase --owner-kit PATH  (reads current, new, confirmation)\n  validate-installation --input DIRECTORY\n  validate-installation-upgrade --existing DIR --candidate DIR\n  export-gateway-credential --bundle PATH --port PORT --remote-token-file PATH --output PATH\n  validate-gateway-credential --input PATH\n  install-gateway-credential --input PATH\n  local-status --owner-kit PATH  (reads one passphrase; daemon/network independent)\n  local-status --owner-kit PATH --device UUID  (required for multi-device kits)\n  local-probe --owner-kit PATH [--device UUID] [--samples N]  (read-only USB probe metadata; passphrase from stdin)\n  local-recover --owner-kit PATH ACTION  (restart-network|forget-bluetooth|cancel-enrollment|usb-hid|ble-hid|reboot)\n  local-recover --owner-kit PATH --device UUID ACTION  (required for multi-device kits)\n  bootstrap-status --private-header PATH  (read-only exact-device policy status)\n  bootstrap-roaming --private-header PATH --installation DIR --network-bundle DIR --journal-dir DIR\n  local-status-bootstrap --private-header PATH\n  local-recover-bootstrap --private-header PATH ACTION"
+            "keyferry-pairing [--bundle PATH] COMMAND\n  create --host-address IP --host-port PORT\n  set-wifi [--replace]  (reads one JSON object from stdin)\n  initialize-recovery\n  validate\n  materialize  (output directory from KEYFERRY_PAIRING_OUTPUT_DIR)\n  status\n  provision\n  migrate-roaming --owner-kit PATH  (reads a passphrase on stdin)\n  update-roaming --owner-kit PATH [--device UUID] --policy PATH  (reads a passphrase on stdin)\n  recover-initial-roaming-policy --owner-kit PATH [--device UUID] --output PATH  (reads a passphrase on stdin)\n  save-roaming-policy --output PATH [--replace]  (reads complete policy JSON)\n  create-owner-kit --output PATH  (reads and confirms a passphrase on stdin)\n  add-owner-device --owner-kit PATH  (reads a passphrase; adds one generated authority)\n  list-owner-devices --owner-kit PATH  (reads a passphrase; returns device identifiers only)\n  issue-installation --owner-kit PATH [--device UUID] --output DIRECTORY  (reads a passphrase on stdin)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --output DIR  (one stdin passphrase; offline mint+grant+header)\n  grant-device-to-installation --owner-kit PATH --device UUID --installation DIR --output DIR\n  materialize-device-bootstrap --owner-kit PATH --device UUID --installation DIR --network-bundle DIR --output DIR\n  change-owner-kit-passphrase --owner-kit PATH  (reads current, new, confirmation)\n  validate-installation --input DIRECTORY\n  revoke-device-from-installation --device UUID --installation DIR --output DIR\n  validate-installation-revocation --existing DIR --candidate DIR --device UUID\n  validate-installation-upgrade --existing DIR --candidate DIR\n  export-gateway-credential --bundle PATH --port PORT --remote-token-file PATH --output PATH\n  validate-gateway-credential --input PATH\n  install-gateway-credential --input PATH\n  local-status --owner-kit PATH  (reads one passphrase; daemon/network independent)\n  local-status --owner-kit PATH --device UUID  (required for multi-device kits)\n  local-probe --owner-kit PATH [--device UUID] [--samples N]  (read-only USB probe metadata; passphrase from stdin)\n  local-recover --owner-kit PATH ACTION  (restart-network|forget-bluetooth|cancel-enrollment|usb-hid|ble-hid|reboot)\n  local-recover --owner-kit PATH --device UUID ACTION  (required for multi-device kits)\n  bootstrap-status --private-header PATH  (read-only exact-device policy status)\n  bootstrap-roaming --private-header PATH --installation DIR --network-bundle DIR --journal-dir DIR\n  local-status-bootstrap --private-header PATH\n  local-recover-bootstrap --private-header PATH ACTION"
         )
         .map_err(|_| "could not write help"),
         _ => Err("use --help for the supported commands"),
@@ -534,20 +550,7 @@ fn validate_installation_upgrade(existing: &Path, candidate: &Path) -> Result<()
         let after = candidate
             .get(before.device_id())
             .ok_or("candidate installation removes a device grant")?;
-        if after.owner_id() != before.owner_id()
-            || after.installation_id() != before.installation_id()
-            || after.owner_ca_der() != before.owner_ca_der()
-            || after.installation_spki_der() != before.installation_spki_der()
-            || after.installation_key_der() != before.installation_key_der()
-            || after.device_server_certificate_der() != before.device_server_certificate_der()
-            || after.desktop_server_certificate_der() != before.desktop_server_certificate_der()
-            || after.desktop_client_certificate_der() != before.desktop_client_certificate_der()
-            || after.device_link_secret() != before.device_link_secret()
-            || after.route_proof_secret() != before.route_proof_secret()
-            || before
-                .device_grant_json()
-                .is_some_and(|grant| after.device_grant_json() != Some(grant))
-        {
+        if !grant_preserved(before, after) {
             return Err("candidate installation changes existing authority material");
         }
     }
@@ -566,6 +569,51 @@ fn validate_installation_upgrade(existing: &Path, candidate: &Path) -> Result<()
                 != reference.desktop_client_certificate_der()
     }) {
         return Err("candidate installation changes computer identity");
+    }
+    Ok(())
+}
+
+fn grant_preserved(
+    before: &keyferry_gateway::InstallationCredentials,
+    after: &keyferry_gateway::InstallationCredentials,
+) -> bool {
+    after.owner_id() == before.owner_id()
+        && after.installation_id() == before.installation_id()
+        && after.owner_ca_der() == before.owner_ca_der()
+        && after.installation_spki_der() == before.installation_spki_der()
+        && after.installation_key_der() == before.installation_key_der()
+        && after.device_server_certificate_der() == before.device_server_certificate_der()
+        && after.desktop_server_certificate_der() == before.desktop_server_certificate_der()
+        && after.desktop_client_certificate_der() == before.desktop_client_certificate_der()
+        && after.device_link_secret() == before.device_link_secret()
+        && after.route_proof_secret() == before.route_proof_secret()
+        && before
+            .device_grant_json()
+            .is_none_or(|grant| after.device_grant_json() == Some(grant))
+}
+
+fn validate_installation_revocation(
+    existing: &Path,
+    candidate: &Path,
+    device: [u8; 16],
+) -> Result<(), &'static str> {
+    let existing = InstallationCredentialSet::load(existing)
+        .map_err(|_| "existing installation credential directory is invalid")?;
+    let candidate = InstallationCredentialSet::load(candidate)
+        .map_err(|_| "candidate installation credential directory is invalid")?;
+    if existing.get(device).is_none()
+        || candidate.get(device).is_some()
+        || existing.len() != candidate.len() + 1
+    {
+        return Err("candidate must remove exactly the selected device grant");
+    }
+    for after in candidate.iter() {
+        if !existing
+            .get(after.device_id())
+            .is_some_and(|before| grant_preserved(before, after))
+        {
+            return Err("candidate changes a retained device grant");
+        }
     }
     Ok(())
 }
@@ -1331,8 +1379,35 @@ fn grant_device_to_installation(
         device_id,
     )
     .map_err(|_| "owner-kit authentication, device grant, or installation match failed")?;
+    publish_installation_generation(output, &expanded, |staged| {
+        validate_installation_upgrade(existing_path, staged)
+    })
+}
+
+fn revoke_device_from_installation(
+    existing: &Path,
+    device: [u8; 16],
+    output: &Path,
+) -> Result<(), &'static str> {
+    let credentials = InstallationCredentialSet::load(existing)
+        .map_err(|_| "existing installation credential directory is invalid")?;
+    if credentials.len() < 2 {
+        return Err("revocation requires at least one retained device grant");
+    }
+    let reduced = owner_kit::without_device(&credentials, device)
+        .map_err(|_| "device is not granted to this installation")?;
+    publish_installation_generation(output, &reduced, |staged| {
+        validate_installation_revocation(existing, staged, device)
+    })
+}
+
+fn publish_installation_generation(
+    output: &Path,
+    generation: &owner_kit::ExpandedInstallationV3,
+    validate: impl FnOnce(&Path) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     if fs::symlink_metadata(output).is_ok() {
-        return Err("expanded installation output already exists");
+        return Err("installation generation output already exists");
     }
     let parent = output
         .parent()
@@ -1348,12 +1423,12 @@ fn grant_device_to_installation(
     }
     fs::create_dir(&temporary).map_err(|_| "could not allocate expanded installation directory")?;
     let result = create_private_dir(&temporary)
-        .and_then(|()| write_expanded_installation(&temporary, &expanded))
+        .and_then(|()| write_expanded_installation(&temporary, generation))
         .and_then(|()| {
-            validate_installation_upgrade(existing_path, &temporary)?;
+            validate(&temporary)?;
             #[cfg(unix)]
             {
-                for device in &expanded.devices {
+                for device in &generation.devices {
                     sync_private_directory(
                         &temporary.join("devices").join(hex(&device.device_id)),
                     )?;
@@ -1362,7 +1437,7 @@ fn grant_device_to_installation(
                 sync_private_directory(&temporary)?;
             }
             publish_new_installation(&temporary, output)
-                .map_err(|_| "could not publish expanded installation directory")
+                .map_err(|_| "could not publish installation generation")
         });
     if result.is_err() {
         let _ = fs::remove_dir_all(&temporary);
