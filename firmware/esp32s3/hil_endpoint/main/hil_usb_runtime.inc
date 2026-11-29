@@ -32,7 +32,11 @@
       hid_.request_dual_neutral(true);
 #endif
     } else {
+#if defined(KEYFERRY_BOARD_EINK)
+      command_.UsbFault(X4SubmissionUnresolvedLocked());
+#else
       command_.UsbFault();
+#endif
       hid_.on_transport_lost();
 #if defined(KEYFERRY_FILE_HANDOFF)
       ReleaseFileVolumeLocked();
@@ -227,6 +231,22 @@
     Unlock();
   }
 
+  // The main loop restarts only through this commitment, taken under the same lock as
+  // BeginHandheldLeave(): once leaving wins no earlier restart decision can execute, and once a
+  // restart is committed leaving is refused.
+  bool CommitRestart() {
+    if (!Lock()) {
+      return false;
+    }
+    const bool requested = !handheld_leaving_ && (restart_requested_ ||
+                           (restart_not_before_ms_ != 0 &&
+                            keyferry::command::IdfHeldKeyWatchdog::NowMs() >=
+                                restart_not_before_ms_));
+    restart_committed_ = restart_committed_ || requested;
+    Unlock();
+    return requested;
+  }
+
   void Poll() {
     if (!Lock()) {
       return;
@@ -275,8 +295,10 @@
       return;
     }
     const bool supervise_release = StartX4FaultReleaseLocked();
-#endif
+    EndX4SessionLocked();
+#else
     command_.EndSession();
+#endif
 #if defined(KEYFERRY_FILE_HANDOFF)
     ReleaseFileVolumeLocked();
 #endif
@@ -314,7 +336,12 @@
     handheld_leaving_ = true;
     restart_requested_ = false;
     restart_not_before_ms_ = 0;
+#if defined(KEYFERRY_BOARD_EINK)
+    EndX4SessionLocked();
+    disarm_waiting_ = false;
+#else
     command_.EndSession();
+#endif
 #if defined(KEYFERRY_FILE_HANDOFF)
     ReleaseFileVolumeLocked();
 #endif
@@ -348,16 +375,7 @@
 #if defined(KEYFERRY_BOARD_EINK)
   keyferry::x4::ExitState PollX4Exit() {
     if (!Lock()) return keyferry::x4::ExitState::kUnconfirmed;
-    const bool lost = !usb_mounted_ || !g_usb_attachment.Admits(x4_exit_.attachment());
-    auto state = x4_exit_.Poll(MonotonicMilliseconds(), NeutralConfirmedLocked(), lost);
-    if (state == keyferry::x4::ExitState::kConfirmed && x4_fault_releasing_) {
-      // The fault's own attachment confirmed neutral. Future sessions start
-      // disarmed and the interrupted command retains its uncertain result.
-      x4_fault_releasing_ = false;
-      handheld_leaving_ = false;
-      x4_exit_ = {};
-      state = x4_exit_.state();
-    }
+    const auto state = PollX4ExitLocked();
     Unlock();
     return state;
   }
@@ -459,7 +477,8 @@
     const bool armed = !provisioning_active_ && !local_maintenance_active_ &&
                          !handheld_leaving_ && OutputReadyLocked() &&
 #if defined(KEYFERRY_BOARD_EINK)
-                         !x4_refresh_in_flight_ && keyferry::x4::DisplayReady() &&
+                         !disarm_waiting_ && !x4_refresh_in_flight_ &&
+                         keyferry::x4::DisplayReady() &&
 #endif
 #if defined(KEYFERRY_FILE_HANDOFF)
                          !FileArmBlockedLocked() &&
@@ -477,10 +496,23 @@
     if (!Lock()) {
       return false;
     }
-    const bool matched = epoch != 0 && epoch == authenticated_epoch_;
+    const bool matched = epoch != 0 && epoch == authenticated_epoch_ &&
+                         (!kX4Classic || !handheld_leaving_);
     if (matched) {
+#if defined(KEYFERRY_BOARD_EINK)
+      EndX4SessionLocked();
+#else
       command_.EndSession();
+#endif
       command_.BeginSession(epoch, peer_input_v1_, peer_input_v2_);
+#if defined(KEYFERRY_BOARD_EINK)
+      if (usb_mounted_) {
+        // The command watchdog is ending with the session. Transfer ownership
+        // of release to the attachment barrier before returning to TLS.
+        BeginX4ReleaseLocked(epoch);
+        hid_.request_dual_neutral(true);
+      }
+#endif
       disarm_waiting_ = true;
     }
     Unlock();
@@ -491,11 +523,17 @@
     if (!Lock()) {
       return false;
     }
-    const bool complete =
-        disarm_waiting_ && epoch != 0 && epoch == authenticated_epoch_ &&
-        keyferry::hid::is_zero(hid_.current_report()) &&
+#if defined(KEYFERRY_BOARD_EINK)
+    const bool release_confirmed = PollX4ExitLocked() == keyferry::x4::ExitState::kIdle &&
+                                   g_usb_attachment.Admits() && NeutralConfirmedLocked();
+#else
+    const bool release_confirmed = keyferry::hid::is_zero(hid_.current_report()) &&
         keyferry::hid::is_zero(hid_.current_mouse_report()) &&
         !hid_.report_needed() && !usb_transfer_.pending;
+#endif
+    const bool complete =
+        disarm_waiting_ && epoch != 0 && epoch == authenticated_epoch_ &&
+        release_confirmed;
     if (complete) {
       disarm_waiting_ = false;
     }
@@ -587,28 +625,67 @@
       if (!queued) {
         UsbTransferFailedLocked();
       } else if (effectful && !usb_transfer_.draining) {
-        const auto now = MonotonicMilliseconds();
-        if (keyboard) {
-          command_.UsbReportAccepted(report, now);
+        const bool still_desired = hid_.report_needed() && hid_.desired_interface() == interface &&
+            (keyboard ? report == hid_.desired_report() :
+                mouse == hid_.desired_mouse_report() && mouse_token == hid_.desired_mouse_logical_token());
+        if (!still_desired) {
+          // Cancel or expiry changed the desired report while TinyUSB owned
+          // the submission. Its callback may still arrive, so drain it.
+          AbortX4AndReleaseLocked(true);
         } else {
-          command_.UsbMouseReportAccepted(mouse, mouse_token, now);
+          const auto now = MonotonicMilliseconds();
+          if (keyboard) {
+            command_.UsbReportAccepted(report, now);
+          } else {
+            command_.UsbMouseReportAccepted(mouse, mouse_token, now);
+          }
+          ServiceX4WatchdogFaultLocked();
         }
-        ServiceX4WatchdogFaultLocked();
       }
     }
     Unlock();
   }
 
-  void BeginX4ReleaseLocked() {
+  void BeginX4ReleaseLocked(const std::uint64_t epoch = 0) {
     // Drain a queued transfer from this attachment without treating its
     // completion as evidence for the newly requested neutral pair.
     x4_exit_.Begin(MonotonicMilliseconds(), usb_mounted_, g_usb_attachment.Ends());
-    usb_transfer_.Drain();
+    usb_transfer_.Drain(epoch);
+  }
+
+  keyferry::x4::ExitState PollX4ExitLocked() {
+    using keyferry::x4::ExitState;
+    const bool lost = !usb_mounted_ || !g_usb_attachment.Admits(x4_exit_.attachment());
+    const auto state = x4_exit_.Poll(MonotonicMilliseconds(), NeutralConfirmedLocked(), lost);
+    if (state == ExitState::kConfirmed && (x4_fault_releasing_ || disarm_waiting_)) {
+      // Fault recovery may admit another disarmed session. DISARM keeps its
+      // existing session and may now acknowledge the two neutral reports.
+      x4_fault_releasing_ = false;
+      handheld_leaving_ = false;
+      x4_exit_ = {};
+      return ExitState::kIdle;
+    }
+    if (disarm_waiting_ && (state == ExitState::kUnconfirmed || state == ExitState::kTimeout)) {
+      handheld_leaving_ = true;
+      usb_transfer_.Drain();
+      EndX4SessionLocked();
+      RevokeX4SessionLocked();
+    }
+    return state;
+  }
+
+  bool X4SubmissionUnresolvedLocked() const {
+    return x4_usb_submit_deadline_ms_ != 0 && usb_transfer_.pending;
+  }
+
+  void EndX4SessionLocked(const bool submission_uncertain = false) {
+    if (submission_uncertain || X4SubmissionUnresolvedLocked()) command_.UsbFault(true);
+    command_.EndSession();
   }
 
   bool StartX4FaultReleaseLocked(const bool required = false) {
     const bool possible_input =
-        command_.active() || !keyferry::hid::is_zero(hid_.current_report()) ||
+        disarm_waiting_ || command_.active() || !keyferry::hid::is_zero(hid_.current_report()) ||
         !keyferry::hid::is_zero(hid_.current_mouse_report()) ||
         (usb_transfer_.pending &&
          (!keyferry::hid::is_zero(usb_transfer_report_) ||
@@ -622,9 +699,13 @@
     return true;
   }
 
-  void AbortX4AndReleaseLocked() {
+  void AbortX4AndReleaseLocked(const bool submission_uncertain = false) {
     if (!StartX4FaultReleaseLocked(true)) return;
-    command_.EndSession();
+    EndX4SessionLocked(submission_uncertain);
+    RevokeX4SessionLocked();
+  }
+
+  void RevokeX4SessionLocked() {
     hid_.request_dual_neutral(true);
     authenticated_epoch_ = 0;
     peer_input_v1_ = false;

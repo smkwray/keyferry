@@ -493,6 +493,18 @@ def run_cpp_check(compiler: str, *, only=None, inspect_executable=None) -> None:
              transport / "test/esp_transport_test.cpp"],
         ))
         msvc = Path(compiler).name.lower() in {"cl", "cl.exe"}
+        if only is None or "x4-release-test" in only:
+            x4_test = ROOT / "firmware/esp32s3/hil_endpoint/test"
+            x4_shims = tmp / "idf-x4-provisioning"
+            for header in ("class/hid/hid_device.h", "freertos/FreeRTOS.h", "freertos/queue.h"):
+                path = x4_shims / header
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('#include "x4_provisioning_test_stubs.h"\n', encoding="utf-8")
+            _, prov_includes, prov_sources = next(check for check in checks if check[0] == "provisioning-test")
+            _, includes, sources = next(check for check in checks if check[0] == "x4-release-test")
+            includes.extend([x4_shims, x4_test, *prov_includes[1:]])
+            sources.extend(source for source in prov_sources[:-1] if source not in sources)
+            sources.append(ROOT / "firmware/esp32s3/hil_endpoint/main/provisioning_adapter.cpp")
         if only is None:
             # USB Drive: production drive.cpp on the pinned ESP-IDF's own FatFs (C sources, built
             # without warnings as errors); only the platform headers are substituted.
@@ -536,7 +548,7 @@ def run_cpp_check(compiler: str, *, only=None, inspect_executable=None) -> None:
                 [handheld / "src/messages.cpp", handheld / "test/messages_test.cpp"],
             ))
         for name, includes, sources in checks:
-            if only is not None and name != only:
+            if only is not None and name not in only:
                 continue
             executable = tmp / (f"{name}.exe" if sys.platform == "win32" else name)
             if msvc:
@@ -630,7 +642,7 @@ def run_x4c_check(compiler: str | None, *, require_sdk: bool = False, provisioni
             suffix = ".exe" if sys.platform == "win32" else ""
             env |= {"KEYFERRY_X4C_PAIRING": str(target / f"debug/keyferry-pairing{suffix}"),
                     "KEYFERRY_X4C_CARGO_TARGET": str(target)}
-            run_cpp_check(compiler, only="runtime-config-test", inspect_executable=lambda runtime:
+            run_cpp_check(compiler, only={"runtime-config-test"}, inspect_executable=lambda runtime:
                           run(tests, env=env | {"KEYFERRY_X4C_RUNTIME_TEST": str(runtime)}))
         else:
             run(tests, env=env)
@@ -670,7 +682,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--strict", action="store_true", help="require Rust and C++ toolchains")
     parser.add_argument("--firmware-only", action="store_true", help="run source, Python and native firmware checks without Rust builds")
-    parser.add_argument("--x4c-loader", action="store_true", help="run the X4 Classic loader host checks only")
+    parser.add_argument("--x4c-loader", action="store_true", help="run the X4 Classic offline host checks")
     parser.add_argument("--x4c-provisioning", action="store_true",
                         help="include synthetic provisioning, storage parity and grant revocation in X4 host checks")
     args = parser.parse_args()
@@ -680,6 +692,7 @@ def main() -> None:
         if not compiler:
             parser.error("--x4c-loader requires a C compiler")
         run_x4c_check(compiler, require_sdk=True, provisioning=args.x4c_provisioning)
+        run_cpp_check(compiler, only={"x4-release-test", "x4-policy-test"})
         return
 
     run([sys.executable, "scripts/check_process_spawns.py"])

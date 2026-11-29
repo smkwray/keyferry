@@ -1,4 +1,5 @@
 #include "keyferry/command_executor.h"
+#include "provisioning_adapter.h"
 #include "usb_attachment.h"
 #include "x4_board.h"
 
@@ -12,6 +13,10 @@
 namespace {
 std::uint64_t fake_ms{};
 keyferry::x4::DisplayHealth panel;
+std::uint8_t buttons{};
+unsigned route{}, disconnects{}, uninstalls{};
+bool restore_succeeds{};
+keyferry::x4::Screen startup_screen;
 }
 
 namespace keyferry::command {
@@ -23,6 +28,17 @@ struct IdfHeldKeyWatchdog {
 namespace keyferry::x4 {
 bool DisplayReady() { return panel.Ready(); }
 bool DisplayFailed() { return panel.Failed(static_cast<std::uint32_t>(fake_ms)); }
+std::uint8_t ReadButtons() { return buttons; }
+bool StartDisplay(Screen screen, bool, void*, TakeScreen, EndRefresh) {
+  startup_screen = screen;
+  return true;
+}
+bool StopDisplay() { return true; }
+bool RestoreReaderUsb(UsbHandoff& handoff) {
+  return handoff.Restore([] { ++disconnects; return true; },
+                         [] { ++uninstalls; return true; },
+                         [] { if (!restore_succeeds) return false; route = 2; return true; });
+}
 }
 
 namespace {
@@ -34,22 +50,65 @@ using x4::ExitState;
 
 constexpr bool kX4Classic = true;
 constexpr std::array<std::uint8_t, 32> kProfile{0x55};
-int g_x4_usb_service_handle;
+struct FakeTask {
+  void (*entry)(void*){};
+  void* context{};
+  unsigned notifications{};
+};
+using TaskHandle_t = FakeTask*;
+FakeTask g_x4_usb_service_handle, provisioning_task;
 auto* const g_x4_usb_service_task = &g_x4_usb_service_handle;
 hil::UsbAttachmentLatch g_usb_attachment;
 
 struct Device {
   void (*during_submit)(void*){};
+  void (*during_provisioning_submit)(void*){};
   void* context{};
   std::array<std::uint8_t, 8> report{};
   std::uint16_t length{};
   std::uint8_t instance{};
   unsigned requests{};
+  unsigned provisioning_submits{};
 } usb;
 
-void xTaskNotifyGive(int*) { ++usb.requests; }
-bool tud_hid_n_ready(std::uint8_t) { return usb.length == 0; }
+void xTaskNotifyGive(TaskHandle_t task) {
+  if (task == g_x4_usb_service_task) ++usb.requests;
+  else ++task->notifications;
+}
+int xTaskCreate(void (*entry)(void*), const char*, unsigned, void* context, unsigned,
+                TaskHandle_t* handle) {
+  provisioning_task = {entry, context, 0};
+  *handle = &provisioning_task;
+  return pdPASS;
+}
+struct TaskSuspended {};
+struct Restarted {};
+struct StartupStopped {};
+unsigned ulTaskNotifyTake(int, std::uint32_t) {
+  const auto count = provisioning_task.notifications;
+  assert(count != 0);
+  provisioning_task.notifications = 0;
+  return count;
+}
+void vTaskSuspend(TaskHandle_t) { throw TaskSuspended{}; }
+void esp_restart() { throw Restarted{}; }
+void vTaskDelay(unsigned) {
+  fake_ms += 100;
+  buttons = fake_ms >= 400 ? x4::kBackButtonMask : 0;
+  if (startup_screen.exit == ExitState::kUsbError || fake_ms >= 4000) throw StartupStopped{};
+}
+}  // namespace
+
+bool tud_hid_n_ready(std::uint8_t instance) {
+  return instance == keyferry::hil::kProvisioningHidInstance || usb.length == 0;
+}
 bool tud_hid_n_report(std::uint8_t instance, std::uint8_t, const void* bytes, std::uint16_t length) {
+  if (instance == keyferry::hil::kProvisioningHidInstance) {
+    assert(length == keyferry::provisioning::kReportBytes);
+    ++usb.provisioning_submits;
+    if (usb.during_provisioning_submit != nullptr) usb.during_provisioning_submit(usb.context);
+    return true;
+  }
   assert(usb.length == 0 && length <= usb.report.size());
   if (usb.during_submit != nullptr) usb.during_submit(usb.context);
   usb.instance = instance;
@@ -57,6 +116,11 @@ bool tud_hid_n_report(std::uint8_t instance, std::uint8_t, const void* bytes, st
   std::memcpy(usb.report.data(), bytes, length);
   return true;
 }
+
+namespace {
+extern "C" void tud_hid_report_complete_cb(std::uint8_t, const std::uint8_t*, std::uint16_t);
+class HilRuntime;
+HilRuntime* g_runtime{};
 
 class Watchdog final : public command::HeldKeyDeadlineScheduler {
  public:
@@ -77,10 +141,13 @@ class Watchdog final : public command::HeldKeyDeadlineScheduler {
 
 // ESP adapters are replaced at their boundaries. All methods in the include
 // are also compiled into the firmware's HilRuntime.
-class HilRuntime final : public endpoint::Effects, public command::ResultSink {
+class HilRuntime final : public endpoint::Effects, public command::ResultSink,
+                         public provisioning::Effects, public hil::ProvisioningPolicy {
  public:
   HilRuntime() : command_(hid_, *this, watchdog, kProfile), tls_({1}, *this) {
+    g_runtime = this;
     fake_ms = 100;
+    buttons = 0;
     usb = {};
     g_usb_attachment.End();
     assert(hid_.enable_mouse_interface());
@@ -98,7 +165,7 @@ class HilRuntime final : public endpoint::Effects, public command::ResultSink {
     assert(usb.length != 0);
     const auto length = usb.length;
     usb.length = 0;
-    UsbReportCompleted(usb.instance, usb.report.data(), length);
+    tud_hid_report_complete_cb(usb.instance, usb.report.data(), length);
   }
   void NeutralPair() {
     SubmitUsbReport();
@@ -137,7 +204,7 @@ class HilRuntime final : public endpoint::Effects, public command::ResultSink {
     assert(Receive(MessageType::kSessionReady, 1, ready));
     assert(tls_.authenticated());
   }
-  void HoldKey() {
+  void HoldKey(std::uint32_t lifetime_ms = 5000) {
     assert(Receive(MessageType::kArm, 2, std::array<std::uint8_t, 5>{1}));
     const std::array<std::uint8_t, 16> actions{
         1, 8, 0x02, 0, 0x04, 0, 0, 0, 0, 0,  // Shift down with a placeholder usage.
@@ -145,7 +212,7 @@ class HilRuntime final : public endpoint::Effects, public command::ResultSink {
         3, 0};
     std::array<std::uint8_t, 55 + actions.size()> command{};
     command[0] = 1;
-    WriteLe32(command.data() + 16, 5000);
+    WriteLe32(command.data() + 16, lifetime_ms);
     std::copy(kProfile.begin(), kProfile.end(), command.begin() + 20);
     command[52] = 1;
     command[53] = static_cast<std::uint8_t>(actions.size());
@@ -154,10 +221,26 @@ class HilRuntime final : public endpoint::Effects, public command::ResultSink {
     SubmitUsbReport();
     assert(usb.length == 8 && usb.report[0] == 0x02 && usb.report[2] == 0x04);
   }
+  void Cancel() {
+    std::array<std::uint8_t, 55> command{};
+    command[0] = 1;
+    WriteLe32(command.data() + 16, 5000);
+    std::copy(kProfile.begin(), kProfile.end(), command.begin() + 20);
+    command[52] = static_cast<std::uint8_t>(protocol::CommandKind::kCancel);
+    assert(Receive(MessageType::kCommand, 4, command));
+  }
+  void RequestDisarm() {
+    assert(Receive(MessageType::kDisarm, 4, std::array<std::uint8_t, 0>{}));
+  }
+  bool DisarmAcknowledged() {
+    static_cast<void>(tls_.Service());
+    return disarm_acknowledged_;
+  }
   bool Revoked() const {
     return session_abort_requested_ && authenticated_epoch_ == 0 && command_.epoch() == 0;
   }
   auto LastResult() const { return x4_result_; }
+  auto TerminalResult() const { return terminal_result_; }
   bool Neutral() { return NeutralConfirmedLocked(); }
   Watchdog watchdog;
 
@@ -176,7 +259,7 @@ class HilRuntime final : public endpoint::Effects, public command::ResultSink {
   }
   bool Lock() { assert(!locked_); locked_ = true; return true; }
   void Unlock() { assert(locked_); locked_ = false; }
-  std::uint64_t MonotonicMilliseconds() const { return fake_ms; }
+  std::uint64_t MonotonicMilliseconds() override { return fake_ms; }
   void ServiceBleHid() { assert(false); }
   void ClearResults() {}
 
@@ -189,7 +272,34 @@ class HilRuntime final : public endpoint::Effects, public command::ResultSink {
     std::fill_n(digest, 32, std::uint8_t{0x40});
     return true;
   }
-  bool SendTls(const std::uint8_t*, std::size_t) override { return true; }
+  bool SendTls(const std::uint8_t* wire, std::size_t length) override {
+    std::array<std::uint8_t, endpoint::kMaxWireFrame> scratch{};
+    protocol::DecodedFrame frame{};
+    assert(protocol::DecodeWireFrame(wire, length, scratch.data(), scratch.size(), &frame) ==
+           protocol::CodecError::kOk);
+    if (frame.message_type == static_cast<std::uint8_t>(MessageType::kAck) &&
+        frame.payload[0] == static_cast<std::uint8_t>(MessageType::kDisarm)) {
+      disarm_acknowledged_ = true;
+    }
+    return true;
+  }
+  bool HmacSha256(const std::array<std::uint8_t, 32>&, const provisioning::ByteSpan*,
+                  std::size_t, std::array<std::uint8_t, 32>*) override { return false; }
+  config::StorageStatus Commit(const config::EndpointConfig&, config::Selection*) override {
+    assert(false);
+    return {};
+  }
+  config::MigrationStatus MigrateToRoaming(const config::RoamingEndpointConfig&,
+      const config::RecoverySecret&, const config::RecoveryTransactionId&) override {
+    assert(false);
+    return {};
+  }
+  bool EnterProvisioning(bool) override { return false; }
+  bool ProvisioningActive() override { return false; }
+  bool CommitAllowed() override { return false; }
+  void LeaveProvisioning() override {}
+  void ProvisioningFault() override { assert(false); }
+  void ProvisioningCommitResponseCompleted() override { assert(false); }
   bool BuildRouteProof(std::uint64_t, const std::uint8_t*, const std::uint8_t*,
                       std::uint8_t*) override { return false; }
   bool HandleGatewayHandoff(std::uint64_t, const protocol::GatewayHandoffRequest&,
@@ -201,7 +311,12 @@ class HilRuntime final : public endpoint::Effects, public command::ResultSink {
     return command_.HandleAuthenticated(epoch, frame, fake_ms);
   }
   void CommandResult(std::uint32_t, const std::array<std::uint8_t, 16>&,
-                     protocol::ResultCode result) override { x4_result_ = result; }
+                     protocol::ResultCode result) override {
+    if (result >= protocol::ResultCode::kEmitted) {
+      x4_result_ = result;
+      terminal_result_ = result;
+    }
+  }
   void InputCommandResult(std::uint32_t, const command::InputResultEvidence& result) override {
     x4_result_ = result.result;
   }
@@ -229,7 +344,17 @@ class HilRuntime final : public endpoint::Effects, public command::ResultSink {
   bool restart_requested_{}, disarm_waiting_{}, handheld_leaving_{};
   bool session_abort_requested_{}, ble_release_in_flight_{};
   bool x4_fault_releasing_{}, x4_refresh_in_flight_{}, x4_panel_failed_{};
+  bool disarm_acknowledged_{};
+  protocol::ResultCode terminal_result_{};
 };
+
+hil::ProvisioningAdapter* g_provisioning{};
+std::atomic_bool g_ble_control_usb{};
+
+#define ESP_LOGE(...) static_cast<void>(0)
+#include "hil_usb_callbacks.inc"
+#include "x4_application.inc"
+#undef ESP_LOGE
 
 void HoldWithLiveSession(HilRuntime& runtime) {
   runtime.Mount();
@@ -362,26 +487,148 @@ void SubmissionStallKeepsDeadlineRunnable() {
   assert(runtime.PollX4Exit() == ExitState::kTimeout);
 }
 
+void CancelDuringSubmissionStaysSupervised() {
+  for (const bool expired : {false, true}) {
+    HilRuntime runtime;
+    runtime.Mount();
+    runtime.NeutralPair();
+    runtime.FinishAuthentication();
+    runtime.NeutralPair();
+    usb.context = &runtime;
+    usb.during_submit = expired ? +[](void* context) {
+      fake_ms += 130;
+      static_cast<HilRuntime*>(context)->Poll();
+    } : +[](void* context) { static_cast<HilRuntime*>(context)->Cancel(); };
+    runtime.HoldKey(expired ? 120 : 5000);
+    usb.during_submit = nullptr;
+    assert(runtime.Revoked() && runtime.PollX4Exit() == ExitState::kWaiting);
+    assert(runtime.TerminalResult() == protocol::ResultCode::kUnknown);
+    if (expired) {
+      runtime.Complete();
+      runtime.NeutralPair();
+      assert(runtime.PollX4Exit() == ExitState::kIdle);
+    } else {
+      fake_ms += 3000;
+      assert(runtime.PollX4Exit() == ExitState::kTimeout);
+    }
+  }
+}
+
+void DisarmWaitsForBothNeutralCompletions() {
+  for (const bool timeout : {true, false}) {
+    HilRuntime runtime;
+    HoldWithLiveSession(runtime);
+    runtime.Complete();
+    runtime.RequestDisarm();
+    assert(!runtime.DisarmAcknowledged());
+    runtime.SubmitUsbReport();
+    runtime.Complete();
+    assert(!runtime.DisarmAcknowledged());
+    runtime.SubmitUsbReport();
+    assert(usb.instance == hil::kMouseHidInstance);
+    if (timeout) {
+      fake_ms += 3000;
+      assert(runtime.PollX4Exit() == ExitState::kTimeout && runtime.Revoked());
+      assert(runtime.LastResult() == protocol::ResultCode::kUnknown);
+    }
+    runtime.Complete();
+    assert(runtime.DisarmAcknowledged() == !timeout);
+    assert(runtime.PollX4Exit() == (timeout ? ExitState::kTimeout : ExitState::kIdle));
+  }
+}
+
+void NewPaintAfterClockSampleKeepsInputReady() {
+  HilRuntime runtime;
+  runtime.Mount();
+  runtime.NeutralPair();
+  runtime.FinishAuthentication();
+  runtime.NeutralPair();
+  panel.BeginPaint(101);
+  runtime.Poll();  // The supervisor saw the clock at 100, then observed the new paint.
+  panel.EndPaint(true);
+  assert(x4::DisplayReady() && !runtime.Revoked());
+  runtime.HoldKey();
+}
+
+void StalledProvisioningResponseCannotDelayRelease() {
+  HilRuntime runtime;
+  HoldWithLiveSession(runtime);
+  provisioning::Session session({1}, {2}, 0, runtime);
+  hil::ProvisioningAdapter adapter(session, runtime, runtime, hil::kProvisioningHidInstance);
+  assert(adapter.Initialize());
+  g_provisioning = &adapter;
+  x4::BackButton back;
+  X4ProvisioningWorker worker(adapter);
+  assert(worker.Start());
+  const std::array<std::uint8_t, provisioning::kReportBytes> status{
+      static_cast<std::uint8_t>(provisioning::Operation::kPolicyStatus)};
+  tud_hid_set_report_cb(hil::kProvisioningHidInstance, 0, HID_REPORT_TYPE_OUTPUT,
+                        status.data(), static_cast<std::uint16_t>(status.size()));
+  struct Context { HilRuntime& runtime; x4::BackButton& back; X4ProvisioningWorker& worker; };
+  Context context{runtime, back, worker};
+  usb.context = &context;
+  usb.during_provisioning_submit = [](void* raw) {
+    auto& ctx = *static_cast<Context*>(raw);
+    // The provisioning task is inside tud_hid_n_report. Run the supervisor
+    // independently while neither that call nor the pressed HID transfer returns.
+    ctx.runtime.FireWatchdog();
+    assert(PollX4Application(ctx.runtime, ctx.back, ctx.worker, true) == ExitState::kWaiting);
+    fake_ms += 3000;
+    assert(PollX4Application(ctx.runtime, ctx.back, ctx.worker, true) == ExitState::kTimeout);
+    assert(ctx.runtime.Revoked() && !ctx.worker.Closed());
+    x4::DisplayUpdates updates;
+    x4::Screen screen;
+    assert(ctx.runtime.TakeX4Screen(true, updates, &screen));
+    assert(screen.exit == ExitState::kTimeout && screen.result == protocol::ResultCode::kUnknown);
+  };
+  assert(PollX4Application(runtime, back, worker, true) == ExitState::kIdle);
+  assert(usb.provisioning_submits == 0);
+  try {
+    provisioning_task.entry(provisioning_task.context);
+    assert(false);
+  } catch (const TaskSuspended&) {}
+  assert(worker.Closed() && usb.provisioning_submits == 1);
+  g_provisioning = nullptr;
+}
+
+void StartupInstallFailureRestoresReaderRoute() {
+  for (const bool restored : {true, false}) {
+    HilRuntime runtime;
+    x4::UsbHandoff handoff;
+    route = disconnects = uninstalls = 0;
+    restore_succeeds = restored;
+    try {
+      InstallX4Usb(runtime, handoff, [] { route = 1; return false; });
+      assert(false);
+    } catch (const Restarted&) {
+      assert(restored && route == 2);
+    } catch (const StartupStopped&) {
+      assert(!restored && route == 1 && startup_screen.exit == ExitState::kUsbError);
+    }
+    assert(disconnects == 0 && uninstalls == 0);
+  }
+}
+
 void PhyHandoffAfterPartialInstall() {
   x4::UsbHandoff handoff;
-  unsigned route = 0;
+  unsigned current_route = 0;
   unsigned disconnected = 0;
   unsigned uninstalled = 0;
-  assert(!handoff.InstallOtg([&] { route = 1; return false; }));  // PHY acquired, task start failed.
+  assert(!handoff.InstallOtg([&] { current_route = 1; return false; }));
   auto disconnect = [&] { ++disconnected; return true; };
   auto uninstall = [&] { ++uninstalled; return true; };
   assert(!handoff.Restore(disconnect, uninstall, [] { return false; }));
-  assert(route == 1 && disconnected == 0 && uninstalled == 0);
-  auto reader_route = [&] { route = 2; return true; };
+  assert(current_route == 1 && disconnected == 0 && uninstalled == 0);
+  auto reader_route = [&] { current_route = 2; return true; };
   assert(handoff.Restore(disconnect, uninstall, reader_route));
-  assert(route == 2 && disconnected == 0 && uninstalled == 0);
-  assert(handoff.InstallOtg([&] { route = 1; return true; }));
+  assert(current_route == 2 && disconnected == 0 && uninstalled == 0);
+  assert(handoff.InstallOtg([&] { current_route = 1; return true; }));
   assert(!handoff.Restore([] { return false; }, uninstall, reader_route));
-  assert(route == 1 && uninstalled == 0);
+  assert(current_route == 1 && uninstalled == 0);
   assert(!handoff.Restore(disconnect, [] { return false; }, reader_route));
-  assert(route == 1);
+  assert(current_route == 1);
   assert(handoff.Restore(disconnect, uninstall, reader_route));
-  assert(route == 2 && disconnected == 2 && uninstalled == 1);
+  assert(current_route == 2 && disconnected == 2 && uninstalled == 1);
 }
 
 void MismatchedCompletionCannotConfirmRelease() {
@@ -391,10 +638,17 @@ void MismatchedCompletionCannotConfirmRelease() {
   runtime.Complete();
   runtime.SubmitUsbReport();
   assert(usb.instance == hil::kKeyboardHidInstance);
-  runtime.UsbReportCompleted(hil::kMouseHidInstance, usb.report.data(), usb.length);
+  tud_hid_report_complete_cb(hil::kMouseHidInstance, usb.report.data(), usb.length);
   assert(runtime.PollX4Exit() == ExitState::kUnconfirmed);
   runtime.Complete();
   assert(runtime.PollX4Exit() == ExitState::kUnconfirmed);
+}
+
+void CompletionCallbackForwardsKeyboardAndMouse() {
+  HilRuntime runtime;
+  runtime.Mount();
+  runtime.NeutralPair();
+  assert(runtime.Neutral());
 }
 }  // namespace
 
@@ -405,7 +659,13 @@ int main() {
   IdleUnplugAndStaleNeutral();
   PanelFailureAndShutdownLeaveUsbLive();
   SubmissionStallKeepsDeadlineRunnable();
+  CancelDuringSubmissionStaysSupervised();
+  DisarmWaitsForBothNeutralCompletions();
+  NewPaintAfterClockSampleKeepsInputReady();
+  StalledProvisioningResponseCannotDelayRelease();
+  StartupInstallFailureRestoresReaderRoute();
+  CompletionCallbackForwardsKeyboardAndMouse();
   PhyHandoffAfterPartialInstall();
   MismatchedCompletionCannotConfirmRelease();
-  std::puts("x4_release_test: 8 cases passed");
+  std::puts("x4_release_test: 14 cases passed");
 }

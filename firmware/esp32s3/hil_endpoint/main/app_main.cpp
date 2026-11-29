@@ -1366,22 +1366,6 @@ class HilRuntime final : public keyferry::transport::Delegate,
     Unlock();
   }
 
-  // The main loop restarts only through this commitment, taken under the same lock as
-  // BeginHandheldLeave(): once leaving wins no earlier restart decision can execute, and once a
-  // restart is committed leaving is refused.
-  bool CommitRestart() {
-    if (!Lock()) {
-      return false;
-    }
-    const bool requested = !handheld_leaving_ && (restart_requested_ ||
-                           (restart_not_before_ms_ != 0 &&
-                            keyferry::command::IdfHeldKeyWatchdog::NowMs() >=
-                                restart_not_before_ms_));
-    restart_committed_ = restart_committed_ || requested;
-    Unlock();
-    return requested;
-  }
-
   keyferry::status::Snapshot StatusSnapshot(
       const bool transport_allowed, const keyferry::status::LinkPath link,
       const std::uint64_t config_generation
@@ -2526,31 +2510,7 @@ bool ButtonDown() {
 }
 
 #if defined(KEYFERRY_BOARD_EINK)
-[[noreturn]] void HoldX4StartupFault(const keyferry::x4::StoreStatus stores,
-                                     keyferry::x4::UsbHandoff* usb = nullptr) {
-  using namespace keyferry::x4;
-  Screen screen{};
-  screen.link = Link::kFault;
-  screen.stores = stores;
-  ESP_LOGE(kTag, "X4 startup inhibited: stores=%u", static_cast<unsigned>(stores));
-  StartDisplay(screen, false);
-  BackButton back;
-  for (;;) {
-    if (back.Update((ReadButtons() & kBackButtonMask) != 0,
-                    keyferry::command::IdfHeldKeyWatchdog::NowMs()) &&
-        screen.exit != ExitState::kUsbError && screen.exit != ExitState::kPanelError) {
-      // Startup never admitted an attachment or a command.
-      if (usb == nullptr || RestoreReaderUsb(*usb)) {
-        if (StopDisplay()) esp_restart();
-        screen.exit = ExitState::kPanelError;
-      } else {
-        screen.exit = ExitState::kUsbError;
-        if (StopDisplay()) StartDisplay(screen, false);
-      }
-    }
-    vTaskDelay(1);
-  }
-}
+#include "x4_application.inc"
 #endif
 
 void StatusTask(void* context) {
@@ -2908,84 +2868,7 @@ extern "C" void tud_event_hook_cb(const std::uint8_t, const std::uint32_t event_
   }
 }
 
-extern "C" void tud_hid_set_report_cb(
-    const std::uint8_t instance, const std::uint8_t report_id,
-    const hid_report_type_t report_type, const std::uint8_t* buffer,
-    const std::uint16_t length) {
-#if defined(KEYFERRY_BOARD_HANDHELD)
-  if (keyferry::handheld::UsbOwnedByHandheld()) {
-    return;
-  }
-#endif
-  const auto provisioning_instance =
-      g_ble_control_usb.load(std::memory_order_acquire)
-          ? keyferry::hil::kBleControlProvisioningHidInstance
-          : keyferry::hil::kProvisioningHidInstance;
-  if (!g_ble_control_usb.load(std::memory_order_acquire) &&
-      instance == keyferry::hil::kKeyboardHidInstance) {
-    // Boot-keyboard LED output is intentionally ignored and never routed to
-    // provisioning or command authority.
-    return;
-  }
-  // Only the provisioning interface accepts output reports. Any other interface has none, so
-  // a stray SET_REPORT from the target is ignored: it must not end the authenticated session.
-  if (instance == provisioning_instance && g_provisioning != nullptr) {
-    g_provisioning->SetReport(instance, report_id, report_type, buffer, length);
-  }
-}
-
-extern "C" void tud_hid_report_complete_cb(
-    const std::uint8_t instance, const std::uint8_t* report,
-    const std::uint16_t length) {
-#if defined(KEYFERRY_BOARD_HANDHELD)
-  if (keyferry::handheld::UsbOwnedByHandheld()) {
-    keyferry::handheld::HandheldHidReportComplete(instance);
-    return;
-  }
-#endif
-  const bool control_only = g_ble_control_usb.load(std::memory_order_acquire);
-  const auto provisioning_instance =
-      control_only ? keyferry::hil::kBleControlProvisioningHidInstance
-                   : keyferry::hil::kProvisioningHidInstance;
-  if (!control_only && instance == keyferry::hil::kKeyboardHidInstance &&
-      g_runtime != nullptr) {
-    g_runtime->UsbReportCompleted(instance, report, length);
-  } else if (!control_only && instance == keyferry::hil::kMouseHidInstance &&
-             g_runtime != nullptr) {
-    g_runtime->UsbReportCompleted(instance, report, length);
-  } else if (instance == provisioning_instance && g_provisioning != nullptr) {
-    g_provisioning->ReportCompleted(instance, length);
-  } else if (g_runtime != nullptr) {
-    g_runtime->FailClosed(0);
-  }
-}
-
-extern "C" void tud_hid_report_failed_cb(
-    const std::uint8_t instance, hid_report_type_t report_type,
-    const std::uint8_t*, std::uint16_t) {
-#if defined(KEYFERRY_BOARD_HANDHELD)
-  if (keyferry::handheld::UsbOwnedByHandheld()) {
-    keyferry::handheld::HandheldHidReportFailed(
-        instance, report_type == HID_REPORT_TYPE_INPUT);
-    return;
-  }
-#endif
-  const bool control_only = g_ble_control_usb.load(std::memory_order_acquire);
-  const auto provisioning_instance =
-      control_only ? keyferry::hil::kBleControlProvisioningHidInstance
-                   : keyferry::hil::kProvisioningHidInstance;
-  if (!control_only && instance == keyferry::hil::kKeyboardHidInstance &&
-      g_runtime != nullptr) {
-    g_runtime->UsbReportFailed(instance);
-  } else if (!control_only && instance == keyferry::hil::kMouseHidInstance &&
-             g_runtime != nullptr) {
-    g_runtime->UsbReportFailed(instance);
-  } else if (instance == provisioning_instance && g_provisioning != nullptr) {
-    g_provisioning->ReportFailed(instance);
-  } else if (g_runtime != nullptr) {
-    g_runtime->FailClosed(0);
-  }
-}
+#include "hil_usb_callbacks.inc"
 
 extern "C" void tud_suspend_cb(bool) {
   g_usb_attachment.End();
@@ -3268,19 +3151,15 @@ extern "C" void app_main() {
   usb_config.event_cb = TinyUsbEventCallback;
 #if defined(KEYFERRY_BOARD_EINK)
   keyferry::x4::UsbHandoff usb_handoff;
-  const bool usb_started = usb_handoff.InstallOtg(
+  InstallX4Usb(runtime, usb_handoff,
       [&usb_config] { return tinyusb_driver_install(&usb_config) == ESP_OK; });
 #else
-  const bool usb_started = tinyusb_driver_install(&usb_config) == ESP_OK;
-#endif
-  if (!usb_started) {
+  if (tinyusb_driver_install(&usb_config) != ESP_OK) {
     runtime.FailClosed(0);
     ESP_LOGE(kTag, "TinyUSB install failed");
-#if defined(KEYFERRY_BOARD_EINK)
-    HoldX4StartupFault(keyferry::x4::StoreStatus::kReady, &usb_handoff);
-#endif
     return;
   }
+#endif
 
 #if defined(KEYFERRY_BOARD_EINK)
   if (xTaskCreate(X4UsbServiceTask, "kf-x4-usb", 2048, nullptr, 2,
@@ -3358,6 +3237,15 @@ extern "C" void app_main() {
 #endif
 #if defined(KEYFERRY_BOARD_EINK)
   using namespace keyferry::x4;
+  X4ProvisioningWorker provisioning_worker(provisioning_adapter);
+  if (!provisioning_worker.Start()) {
+    runtime.FailClosed(0);
+    provisioning_adapter.Close();
+    vTaskDelete(g_x4_usb_service_task);
+    g_x4_usb_service_task = nullptr;
+    HoldX4StartupFault(StoreStatus::kReady, &usb_handoff);
+  }
+  std::uint64_t provisioning_close_deadline_ms = 0;
   static StatusTaskContext x4_status{&runtime, transport_allowed};
   if (!StartDisplay({}, display_orientation == keyferry::protocol::DisplayOrientation::kRotated180,
                     &x4_status,
@@ -3456,39 +3344,32 @@ extern "C" void app_main() {
       }
       was_mounted = mounted;
     }
-    runtime.Poll();
-    runtime.ServiceUsb();
 #if defined(KEYFERRY_BOARD_EINK)
-    const bool exit_requested = back.Update((ReadButtons() & kBackButtonMask) != 0,
-                                            keyferry::command::IdfHeldKeyWatchdog::NowMs());
-    if ((exit_requested || runtime.CommitRestart()) && runtime.BeginHandheldLeave()) {
-      provisioning_adapter.Close();
-    }
-    const auto exit = runtime.PollX4Exit();
-    if (exit == ExitState::kUnconfirmed || exit == ExitState::kTimeout) {
-      provisioning_adapter.Close();
-    }
+    const auto exit = PollX4Application(runtime, back, provisioning_worker, mounted);
     if (exit == ExitState::kConfirmed || exit == ExitState::kOffline) {
-      vTaskDelete(g_x4_usb_service_task);
-      g_x4_usb_service_task = nullptr;
-      if (RestoreReaderUsb(usb_handoff)) {
-        if (StopDisplay()) esp_restart();
-        runtime.X4PanelStopFailed();
-      } else {
+      const auto now = keyferry::command::IdfHeldKeyWatchdog::NowMs();
+      if (provisioning_close_deadline_ms == 0) provisioning_close_deadline_ms = now + 3000;
+      if (provisioning_worker.Closed()) {
+        vTaskDelete(g_x4_usb_service_task);
+        g_x4_usb_service_task = nullptr;
+        if (RestoreReaderUsb(usb_handoff)) {
+          if (StopDisplay()) esp_restart();
+          runtime.X4PanelStopFailed();
+        } else {
+          runtime.X4UsbRestoreFailed();
+        }
+        // TinyUSB may already be gone. The display task can report handoff failure.
+        vTaskSuspend(nullptr);
+      } else if (now >= provisioning_close_deadline_ms) {
         runtime.X4UsbRestoreFailed();
       }
-      // TinyUSB may already be gone. The display task can report handoff failure.
-      vTaskSuspend(nullptr);
     }
-#endif
-    if (mounted
-#if defined(KEYFERRY_BOARD_EINK)
-        && exit == ExitState::kIdle
-#endif
-    ) {
+#else
+    runtime.Poll();
+    runtime.ServiceUsb();
+    if (mounted) {
       provisioning_adapter.Service();
     }
-#if !defined(KEYFERRY_BOARD_EINK)
     if (runtime.CommitRestart()) {
       esp_restart();
     }

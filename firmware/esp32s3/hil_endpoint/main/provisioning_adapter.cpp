@@ -245,7 +245,7 @@ void ProvisioningAdapter::ServiceResponse() {
   if (tud_hid_n_ready(hid_instance_)) {
     response_expected_.store(true, std::memory_order_release);
     if (tud_hid_n_report(hid_instance_, 0, response_.data(),
-                         response_.size())) {
+                         static_cast<std::uint16_t>(response_.size()))) {
       response_in_flight_ = true;
     } else {
       response_expected_.store(false, std::memory_order_release);

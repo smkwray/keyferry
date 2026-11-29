@@ -557,7 +557,7 @@ void CommandExecutor::UsbMouseReportAccepted(const hid::PointerReport& report,
     DriveInput(now_ms);
 }
 
-void CommandExecutor::UsbFault() {
+void CommandExecutor::UsbFault(const bool submission_uncertain) {
     CancelHeldKeyWatchdog();
     if (active_) {
         if (input_active_) {
@@ -565,7 +565,8 @@ void CommandExecutor::UsbFault() {
             EmitInput(protocol::ResultCode::kUnknown, protocol::ErrorCode::kUsbUnavailable);
         } else {
             Emit(command_id_, command_sequence_,
-                 started_ ? protocol::ResultCode::kUnknown : protocol::ResultCode::kAborted);
+                 started_ || submission_uncertain ? protocol::ResultCode::kUnknown
+                                                  : protocol::ResultCode::kAborted);
         }
     }
     active_ = false;

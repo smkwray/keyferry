@@ -60,7 +60,7 @@ class CommandExecutor final {
     void UsbReportAccepted(const hid::BootKeyboardReport& report, std::uint64_t now_ms);
     void UsbMouseReportAccepted(const hid::PointerReport& report,
                                 std::uint64_t logical_token, std::uint64_t now_ms);
-    void UsbFault();
+    void UsbFault(bool submission_uncertain = false);
 
     // Called by an independently scheduled monotonic deadline source, never by Poll().
     void HeldKeyDeadlineFired(std::uint64_t token, std::uint64_t now_ms);

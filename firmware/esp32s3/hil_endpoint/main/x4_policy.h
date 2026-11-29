@@ -243,7 +243,12 @@ class DisplayHealth {
   void Fail() { state_.store(State::kFailed); }
   bool Ready() const { return state_.load() == State::kReady; }
   bool Failed(const std::uint32_t now_ms) {
-    if (painting_.load() && now_ms - paint_started_.load() >= 8000) Fail();
+    if (painting_.load()) {
+      const auto elapsed = now_ms - paint_started_.load();
+      // The display task can start a new paint after the monitor samples now_ms.
+      // A future timestamp is in the upper half of the modular clock range.
+      if (elapsed >= 8000 && elapsed < 0x80000000U) Fail();
+    }
     return state_.load() == State::kFailed;
   }
 

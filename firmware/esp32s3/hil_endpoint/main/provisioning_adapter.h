@@ -28,7 +28,7 @@ class ProvisioningPolicy {
 
 // Bridges TinyUSB callbacks to the portable provisioning session. Callback-side
 // methods never authenticate, decode, erase, write flash, restart, or touch the
-// keyboard executor. Service() is called only by the application loop.
+// keyboard executor. One application task owns Service() and Close().
 class ProvisioningAdapter final {
  public:
   ProvisioningAdapter(provisioning::Session& session,
