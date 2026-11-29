@@ -162,6 +162,10 @@ async fn run(
     } else if let Some(path) = options.installation {
         wait_for_authorization(&path).await;
         let secret_stores = keyferryd::InstallationTlsSecretSet::load(path)?;
+        if secret_stores.is_empty() {
+            keyferryd::daemon_log!("keyferryd is waiting with no authorized devices");
+            return std::future::pending().await;
+        }
         let transports = secret_stores
             .transports()
             .map_err(|error| keyferryd::DaemonError::Tls(error.to_string()))?;

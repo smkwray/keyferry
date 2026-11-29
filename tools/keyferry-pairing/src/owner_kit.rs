@@ -2,7 +2,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use keyferry_gateway::{
     derive_device_link_secret, derive_route_proof_secret, device_gateway_name,
     installation_gateway_name, installation_id_for_spki, DeviceGrantV1, InstallationCredentialSet,
-    InstallationDeviceV3, InstallationManifestV3, MAX_INSTALLATION_DEVICES,
+    InstallationDeviceV3, InstallationIdentity, InstallationManifestV3, MAX_INSTALLATION_DEVICES,
 };
 use rcgen::{
     date_time_ymd, BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
@@ -557,16 +557,21 @@ pub fn expand_installation_with_device(
     credentials: &InstallationCredentialSet,
     new_device_id: [u8; 16],
 ) -> Result<ExpandedInstallationV3, OwnerKitError> {
+    if credentials.retired_devices().contains(&new_device_id) {
+        return Err(OwnerKitError::InvalidAuthority);
+    }
     if credentials.get(new_device_id).is_some() || credentials.len() >= MAX_INSTALLATION_DEVICES {
         return Err(OwnerKitError::InvalidAuthority);
     }
-    let existing = credentials
-        .iter()
-        .next()
-        .ok_or(OwnerKitError::InvalidAuthority)?;
+    let existing = credentials.identity();
     let (schema_version, plaintext) = decrypt_payload(owner_kit, passphrase)?;
     let new_authority =
         select_decrypted_authority(schema_version, &plaintext, Some(new_device_id))?;
+    if new_authority.owner_id != existing.owner_id()
+        || new_authority.owner_ca_der != existing.owner_ca_der()
+    {
+        return Err(OwnerKitError::InvalidAuthority);
+    }
     let mut devices = Vec::with_capacity(credentials.len() + 1);
     for previous in credentials.iter() {
         let old_authority =
@@ -691,19 +696,18 @@ pub fn expand_installation_with_device(
         route_proof_secret: new_route_secret,
         grant_json: encode_grant(&new_grant)?,
     });
-    Ok(installation_generation(existing, devices))
+    Ok(installation_generation(
+        existing,
+        devices,
+        credentials.retired_devices(),
+    ))
 }
 
 pub fn without_device(
     credentials: &InstallationCredentialSet,
     device_id: [u8; 16],
 ) -> Result<ExpandedInstallationV3, OwnerKitError> {
-    let existing = credentials
-        .get(device_id)
-        .ok_or(OwnerKitError::InvalidAuthority)?;
-    if credentials.len() < 2 {
-        return Err(OwnerKitError::InvalidAuthority);
-    }
+    let existing = credentials.identity();
     let devices = credentials
         .iter()
         .filter(|grant| grant.device_id() != device_id)
@@ -723,12 +727,17 @@ pub fn without_device(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(installation_generation(existing, devices))
+    let mut retired = credentials.retired_devices().to_vec();
+    retired.push(device_id);
+    retired.sort_unstable();
+    retired.dedup();
+    Ok(installation_generation(existing, devices, &retired))
 }
 
 fn installation_generation(
-    existing: &keyferry_gateway::InstallationCredentials,
+    existing: &InstallationIdentity,
     mut devices: Vec<IssuedDeviceGrantV1>,
+    retired: &[[u8; 16]],
 ) -> ExpandedInstallationV3 {
     devices.sort_unstable_by_key(|device| device.device_id);
     let manifest = InstallationManifestV3 {
@@ -742,6 +751,7 @@ fn installation_generation(
                 authority_epoch: device.authority_epoch,
             })
             .collect(),
+        retired_device_ids: retired.iter().map(|id| hex(id)).collect(),
     };
     ExpandedInstallationV3 {
         manifest,

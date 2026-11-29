@@ -16,7 +16,8 @@ pub mod roaming;
 pub mod tailnet;
 pub use installation::{
     DeviceGrantV1, InstallationCredentialSet, InstallationCredentials, InstallationDeviceV3,
-    InstallationManifestV3, MAX_INSTALLATION_DEVICES,
+    InstallationIdentity, InstallationManifestV3, InstallationSelection, INSTALLATION_MARKER,
+    MAX_INSTALLATION_DEVICES,
 };
 pub use roaming::*;
 

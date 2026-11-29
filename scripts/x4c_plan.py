@@ -1,7 +1,9 @@
 """Plan X4 Classic flash operations from bytes and offline parser results."""
 
 import csv
+from functools import cache
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -19,6 +21,8 @@ STOCK_TABLE = encode(REFERENCE).ljust(SECTOR_SIZE, b"\xff")
 DERIVATIVE = read_csv(TABLE)
 PARTS = {name: (offset, size) for name, _, _, offset, size, _ in DERIVATIVE}
 PRIVATE_PARTS = ("kf_cfg_a", "kf_cfg_b", "kf_nvs")
+RECOVERY_NAMESPACE = "kf_recovery"
+RECOVERY_KEY = "anchor"
 PROVISION_SCHEMA = "keyferry.x4c-provisioning.v1"
 BOARD_PROFILE = Path(__file__).resolve().parents[1] / "firmware/esp32s3/boards/x4_classic/board.json"
 BOARD_ID = json.loads(BOARD_PROFILE.read_text(encoding="utf-8"))["compatibility_id"]
@@ -137,6 +141,59 @@ def private_path(path, root):
     return path
 
 
+@cache
+def windows_user_sid():
+    result = subprocess.check_output(
+        ["whoami.exe", "/user", "/fo", "csv", "/nh"], text=True, timeout=15,
+    )
+    _, sid = next(csv.reader(result.splitlines()))
+    if not re.fullmatch(r"S-1(?:-[0-9]+)+", sid):
+        raise ValueError("could not identify the owner of the private output")
+    return sid
+
+
+def protect_windows_output(path, *, directory=False):
+    import ctypes
+    from ctypes import wintypes
+
+    # Replace the entire DACL, including any explicit default system entries.
+    # This is the protected owner-only descriptor the pairing helper uses.
+    inheritance = "OICI" if directory else ""
+    sddl = f"D:P(A;{inheritance};FA;;;{windows_user_sid()})"
+    advapi = ctypes.WinDLL("Advapi32", use_last_error=True)
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    convert.restype = wintypes.BOOL
+    set_security = advapi.SetFileSecurityW
+    set_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    set_security.restype = wintypes.BOOL
+    free = ctypes.WinDLL("Kernel32").LocalFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_void_p
+    descriptor = ctypes.c_void_p()
+    if not convert(sddl, 1, ctypes.byref(descriptor), None):
+        raise ValueError("could not protect the private output")
+    try:
+        # PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+        if not set_security(str(path), 0x80000004, descriptor):
+            raise ValueError("could not protect the private output")
+    finally:
+        free(descriptor)
+
+
+def create_private_directory(path):
+    path.mkdir(mode=0o700)
+    if os.name == "nt":
+        protect_windows_output(path, directory=True)
+
+
+def write_private_file(path, data):
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        if os.name == "nt":
+            protect_windows_output(path)
+        stream.write(data)
+
+
 def check_provisioning_metadata(metadata, receipt_sha256):
     if (set(metadata) != {"schema", "board_compatibility_id", "device_id",
                          "first_session_sha256", "efuse_operations"}
@@ -155,11 +212,47 @@ def check_provisioning_metadata(metadata, receipt_sha256):
 
 
 def recovery_anchor(nvs):
-    header = b"KFR2\0\x01\0\xb4\x02" + b"\0" * 7
-    start = nvs.find(header)
-    if start < 0 or nvs.find(header, start + len(header)) != -1:
-        raise ValueError("expected one active Keyferry recovery anchor")
-    return nvs[start:start + 180]
+    """Read the single-namespace, single-chunk factory NVS v2 image."""
+    page_size, entry_size, anchor_size = 4096, 32, 180
+    span = 1 + (anchor_size + entry_size - 1) // entry_size
+    page = nvs[:page_size]
+    error = "expected one readable Keyferry recovery anchor in the factory NVS namespace"
+
+    def le(data):
+        return int.from_bytes(data, "little")
+
+    def nvs_crc(data):
+        return crc32(data, 0xffffffff)
+
+    if (len(nvs) != PARTS["kf_nvs"][1] or nvs[page_size:] != b"\xff" * (len(nvs) - page_size)
+            or page[:9] != b"\xfe\xff\xff\xff\0\0\0\0\xfe"
+            or nvs_crc(page[4:28]) != le(page[28:32])):
+        raise ValueError(error)
+    bitmap = le(page[32:64])
+    written = 2 + span
+    if any((bitmap >> (2 * i)) & 3 != (2 if i < written else 3) for i in range(126)):
+        raise ValueError(error)
+
+    def entry(slot, namespace, kind, count, chunk, name):
+        start = 64 + entry_size * slot
+        item = page[start:start + entry_size]
+        if (item[:4] != bytes((namespace, kind, count, chunk))
+                or item[8:24].split(b"\0", 1)[0] != name.encode("ascii")
+                or nvs_crc(item[:4] + item[8:]) != le(item[4:8])):
+            raise ValueError(error)
+        return item[24:]
+
+    namespace = entry(0, 0, 0x01, 1, 0xff, RECOVERY_NAMESPACE)[0]
+    if not 0 < namespace < 0xff:
+        raise ValueError(error)
+    data = entry(1, namespace, 0x42, span, 0, RECOVERY_KEY)
+    index = entry(1 + span, namespace, 0x48, 1, 0xff, RECOVERY_KEY)
+    anchor = page[128:128 + anchor_size]
+    if (le(index[:4]) != anchor_size or index[4:6] != b"\x01\x00"
+            or le(data[:2]) != anchor_size or le(data[4:]) != nvs_crc(anchor)
+            or anchor[:16] != b"KFR2\0\x01\0\xb4\x02" + b"\0" * 7):
+        raise ValueError(error)
+    return anchor
 
 
 def check_provisioning_storage(images, receipt_sha256, device):
@@ -182,6 +275,18 @@ def check_provisioning_storage(images, receipt_sha256, device):
             or anchor[160:176] != binding
             or crc32(anchor[:-4]) != int.from_bytes(anchor[-4:], "big")):
         raise ValueError("X4 recovery anchor does not match the prepared device and first session")
+    return anchor
+
+
+def storage_grant_digest(pairing, installation, anchor):
+    result = subprocess.run(
+        [str(pairing.resolve()), "validate-x4-storage-grant", "--installation", str(installation)],
+        input=anchor, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30,
+    )
+    digest = result.stdout.strip()
+    if result.returncode or not re.fullmatch(rb"[0-9a-f]{64}", digest):
+        raise ValueError("controller grant is missing or does not match the staged X4 storage")
+    return digest.decode("ascii")
 
 
 def prepare_provisioning(receipt_path, output, pairing, idf_python, root):
@@ -201,34 +306,38 @@ def prepare_provisioning(receipt_path, output, pairing, idf_python, root):
     device = check_provisioning_metadata(metadata, receipt_sha256)
     slot = read_limited(staged / "roaming-slot.bin", PARTS["kf_cfg_a"][1])
     for name in PRIVATE_PARTS[:2]:
-        (output / f"{name}.bin").write_bytes(slot.ljust(PARTS[name][1], b"\xff"))
+        write_private_file(output / f"{name}.bin", slot.ljust(PARTS[name][1], b"\xff"))
     config = staged / "nvs.csv"
     with config.open("x", encoding="utf-8", newline="") as stream:
         csv.writer(stream).writerows([
             ("key", "type", "encoding", "value"),
-            ("kf_recovery", "namespace", "", ""),
-            ("anchor", "file", "binary", "anchor.bin"),
+            (RECOVERY_NAMESPACE, "namespace", "", ""),
+            (RECOVERY_KEY, "file", "binary", "anchor.bin"),
         ])
     command = [str(idf_python.resolve()), "-I", "-B", "-m", "esp_idf_nvs_partition_gen", "generate",
-               config.name, "kf_nvs.bin", hex(PARTS["kf_nvs"][1]), "--outdir", str(output)]
+               config.name, "kf_nvs.bin", hex(PARTS["kf_nvs"][1]), "--outdir", str(staged)]
     result = subprocess.run(command, cwd=staged, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     if result.returncode:
         raise ValueError("clear Keyferry NVS image generation failed")
+    nvs = read_limited(staged / "kf_nvs.bin", PARTS["kf_nvs"][1])
+    write_private_file(output / "kf_nvs.bin", nvs)
     images = {name: read_limited(output / f"{name}.bin", PARTS[name][1]) for name in PRIVATE_PARTS}
-    check_provisioning_storage(images, receipt_sha256, device)
-    for name in ("anchor.bin", "roaming-slot.bin", "nvs.csv", "prepared.json"):
+    anchor = check_provisioning_storage(images, receipt_sha256, device)
+    grant = storage_grant_digest(pairing, staged / "installation", anchor)
+    for name in ("anchor.bin", "roaming-slot.bin", "nvs.csv", "prepared.json", "kf_nvs.bin"):
         (staged / name).unlink()
     # The completed binding is always written last and contains metadata only.
-    with (output / "provisioning.json").open("x", encoding="utf-8", newline="\n") as stream:
-        json.dump(metadata | {"images_sha256": {name: sha256(data) for name, data in images.items()}}, stream)
-        stream.write("\n")
+    completed = metadata | {"images_sha256": {name: sha256(data) for name, data in images.items()},
+                            "grant_sha256": grant}
+    write_private_file(output / "provisioning.json", (json.dumps(completed) + "\n").encode("utf-8"))
 
 
-def load_provisioning(directory, receipt_sha256, root):
+def load_provisioning(directory, receipt_sha256, root, *, pairing):
     directory = private_path(directory, root)
     metadata = parse_metadata(read_limited(directory / "provisioning.json", 4096))
     expected = metadata.pop("images_sha256", None)
+    expected_grant = metadata.pop("grant_sha256", None)
     device = check_provisioning_metadata(metadata, receipt_sha256)
     images = {}
     for name in PRIVATE_PARTS:
@@ -238,7 +347,9 @@ def load_provisioning(directory, receipt_sha256, root):
         images[name] = read_limited(path, PARTS[name][1])
     if expected != {name: sha256(data) for name, data in images.items()}:
         raise ValueError("X4 provisioning image digest mismatch")
-    check_provisioning_storage(images, receipt_sha256, device)
+    anchor = check_provisioning_storage(images, receipt_sha256, device)
+    if expected_grant != storage_grant_digest(pairing, directory / "prepare/installation", anchor):
+        raise ValueError("controller grant does not match the staged X4 preparation")
     return images
 
 

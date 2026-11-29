@@ -639,6 +639,7 @@ def run_x4c_check(compiler: str | None, *, require_sdk: bool = False, provisioni
             cargo = ["cargo", "--locked", "--offline", "--jobs", str(BUILD_JOBS),
                      "--target-dir", str(target)]
             run([cargo[0], "build", *cargo[1:], "-p", "keyferry-pairing"])
+            run([cargo[0], "test", *cargo[1:], "-p", "keyferry-pairing", "installation_update_regressions"])
             suffix = ".exe" if sys.platform == "win32" else ""
             env |= {"KEYFERRY_X4C_PAIRING": str(target / f"debug/keyferry-pairing{suffix}"),
                     "KEYFERRY_X4C_CARGO_TARGET": str(target)}

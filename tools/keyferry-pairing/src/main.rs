@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+mod installation_update;
 mod owner_kit;
 mod provisioning_host;
 
@@ -503,6 +504,42 @@ fn run(
             writeln!(output, "installation credentials valid")
                 .map_err(|_| "could not write status")
         }
+        Some("validate-x4-storage-grant") if args.len() == 3 && args[1] == "--installation" => {
+            let digest = validate_x4_storage_grant(Path::new(&args[2]), input)?;
+            writeln!(output, "{}", hex(&digest)).map_err(|_| "could not write status")
+        }
+        Some("installation-status") if args.len() == 3 && args[1] == "--input" => {
+            let set = installation_update::load(Path::new(&args[2]))?;
+            writeln!(output, "{}", if set.is_empty() { "empty" } else { "ready" })
+                .map_err(|_| "could not write status")
+        }
+        Some("installation-generation") if args.len() == 3 && args[1] == "--input" => {
+            let directory = InstallationCredentialSet::generation_directory(Path::new(&args[2]))
+                .map_err(|_| "installation credential directory is invalid")?;
+            writeln!(output, "{}", directory.display()).map_err(|_| "could not write status")
+        }
+        Some("verify-installation-revoked" | "plan-installation-revocation")
+            if args.len() == 5 && args[1] == "--input" && args[3] == "--device" =>
+        {
+            let set = installation_update::load(Path::new(&args[2]))?;
+            let device = parse_uuid(&args[4])?;
+            if set.retired_devices().contains(&device) && set.get(device).is_none() {
+                Ok(())
+            } else if args[0] == "plan-installation-revocation" {
+                owner_kit::without_device(&set, device)
+                    .map(|_| ())
+                    .map_err(|_| "could not retire this device on the installation")
+            } else {
+                Err("the installed device grant has not been retired")
+            }
+        }
+        Some("apply-installation-update") if args.len() >= 5 && args[1] == "--existing" => {
+            installation_update::apply(Path::new(&args[2]), &args[3..])
+        }
+        #[cfg(unix)]
+        Some("with-install-lock") if args.len() >= 4 => {
+            installation_update::with_install_lock(Path::new(&args[1]), &args[2..])
+        }
         Some("validate-installation-upgrade")
             if args.len() == 5 && args[1] == "--existing" && args[3] == "--candidate" =>
         {
@@ -528,7 +565,7 @@ fn run(
         }
         Some("--help" | "-h" | "help") => writeln!(
             output,
-            "keyferry-pairing [--bundle PATH] COMMAND\n  create --host-address IP --host-port PORT\n  set-wifi [--replace]  (reads one JSON object from stdin)\n  initialize-recovery\n  validate\n  materialize  (output directory from KEYFERRY_PAIRING_OUTPUT_DIR)\n  status\n  provision\n  migrate-roaming --owner-kit PATH  (reads a passphrase on stdin)\n  update-roaming --owner-kit PATH [--device UUID] --policy PATH  (reads a passphrase on stdin)\n  recover-initial-roaming-policy --owner-kit PATH [--device UUID] --output PATH  (reads a passphrase on stdin)\n  save-roaming-policy --output PATH [--replace]  (reads complete policy JSON)\n  create-owner-kit --output PATH  (reads and confirms a passphrase on stdin)\n  add-owner-device --owner-kit PATH  (reads a passphrase; adds one generated authority)\n  list-owner-devices --owner-kit PATH  (reads a passphrase; returns device identifiers only)\n  issue-installation --owner-kit PATH [--device UUID] --output DIRECTORY  (reads a passphrase on stdin)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --output DIR  (one stdin passphrase; offline mint+grant+header)\n  prepare-stick --x4-dry-run FIRST_SESSION_SHA256 --output DIR  (synthetic offline storage; no hardware)\n  grant-device-to-installation --owner-kit PATH --device UUID --installation DIR --output DIR\n  materialize-device-bootstrap --owner-kit PATH --device UUID --installation DIR --network-bundle DIR --output DIR\n  change-owner-kit-passphrase --owner-kit PATH  (reads current, new, confirmation)\n  validate-installation --input DIRECTORY\n  revoke-device-from-installation --device UUID --installation DIR --output DIR\n  validate-installation-revocation --existing DIR --candidate DIR --device UUID\n  validate-installation-upgrade --existing DIR --candidate DIR\n  export-gateway-credential --bundle PATH --port PORT --remote-token-file PATH --output PATH\n  validate-gateway-credential --input PATH\n  install-gateway-credential --input PATH\n  local-status --owner-kit PATH  (reads one passphrase; daemon/network independent)\n  local-status --owner-kit PATH --device UUID  (required for multi-device kits)\n  local-probe --owner-kit PATH [--device UUID] [--samples N]  (read-only USB probe metadata; passphrase from stdin)\n  local-recover --owner-kit PATH ACTION  (restart-network|forget-bluetooth|cancel-enrollment|usb-hid|ble-hid|reboot)\n  local-recover --owner-kit PATH --device UUID ACTION  (required for multi-device kits)\n  bootstrap-status --private-header PATH  (read-only exact-device policy status)\n  bootstrap-roaming --private-header PATH --installation DIR --network-bundle DIR --journal-dir DIR\n  local-status-bootstrap --private-header PATH\n  local-recover-bootstrap --private-header PATH ACTION"
+            "keyferry-pairing [--bundle PATH] COMMAND\n  create --host-address IP --host-port PORT\n  set-wifi [--replace]  (reads one JSON object from stdin)\n  initialize-recovery\n  validate\n  materialize  (output directory from KEYFERRY_PAIRING_OUTPUT_DIR)\n  status\n  provision\n  migrate-roaming --owner-kit PATH  (reads a passphrase on stdin)\n  update-roaming --owner-kit PATH [--device UUID] --policy PATH  (reads a passphrase on stdin)\n  recover-initial-roaming-policy --owner-kit PATH [--device UUID] --output PATH  (reads a passphrase on stdin)\n  save-roaming-policy --output PATH [--replace]  (reads complete policy JSON)\n  create-owner-kit --output PATH  (reads and confirms a passphrase on stdin)\n  add-owner-device --owner-kit PATH  (reads a passphrase; adds one generated authority)\n  list-owner-devices --owner-kit PATH  (reads a passphrase; returns device identifiers only)\n  issue-installation --owner-kit PATH [--device UUID] --output DIRECTORY  (reads a passphrase on stdin)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --output DIR  (one stdin passphrase; offline mint+grant+header)\n  prepare-stick --x4-dry-run FIRST_SESSION_SHA256 --output DIR  (synthetic offline storage; no hardware)\n  grant-device-to-installation --owner-kit PATH --device UUID --installation DIR --output DIR\n  materialize-device-bootstrap --owner-kit PATH --device UUID --installation DIR --network-bundle DIR --output DIR\n  change-owner-kit-passphrase --owner-kit PATH  (reads current, new, confirmation)\n  validate-installation --input DIRECTORY\n  revoke-device-from-installation --device UUID --installation DIR --output DIR\n  validate-installation-revocation --existing DIR --candidate DIR --device UUID\n  verify-installation-revoked --input DIR --device UUID\n  validate-installation-upgrade --existing DIR --candidate DIR\n  export-gateway-credential --bundle PATH --port PORT --remote-token-file PATH --output PATH\n  validate-gateway-credential --input PATH\n  install-gateway-credential --input PATH\n  local-status --owner-kit PATH  (reads one passphrase; daemon/network independent)\n  local-status --owner-kit PATH --device UUID  (required for multi-device kits)\n  local-probe --owner-kit PATH [--device UUID] [--samples N]  (read-only USB probe metadata; passphrase from stdin)\n  local-recover --owner-kit PATH ACTION  (restart-network|forget-bluetooth|cancel-enrollment|usb-hid|ble-hid|reboot)\n  local-recover --owner-kit PATH --device UUID ACTION  (required for multi-device kits)\n  bootstrap-status --private-header PATH  (read-only exact-device policy status)\n  bootstrap-roaming --private-header PATH --installation DIR --network-bundle DIR --journal-dir DIR\n  local-status-bootstrap --private-header PATH\n  local-recover-bootstrap --private-header PATH ACTION"
         )
         .map_err(|_| "could not write help"),
         _ => Err("use --help for the supported commands"),
@@ -541,11 +578,76 @@ fn validate_installation_directory(input: &Path) -> Result<(), &'static str> {
         .map_err(|_| "installation credential directory is invalid")
 }
 
+fn validate_x4_storage_grant(
+    installation: &Path,
+    input: &mut dyn Read,
+) -> Result<[u8; 32], &'static str> {
+    use keyferry_gateway::{derive_device_link_secret, derive_route_proof_secret};
+
+    let mut anchor = Zeroizing::new(Vec::new());
+    input
+        .take(181)
+        .read_to_end(&mut anchor)
+        .map_err(|_| "could not read recovery anchor")?;
+    if anchor.len() != 180
+        || &anchor[..16] != b"KFR2\0\x01\0\xb4\x02\0\0\0\0\0\0\0"
+        || crc32fast::hash(&anchor[..176]).to_be_bytes() != anchor[176..]
+    {
+        return Err("invalid recovery anchor");
+    }
+    let device = anchor[32..48].try_into().expect("device ID size");
+    let owner = anchor[48..64].try_into().expect("owner ID size");
+    let epoch = u64::from_be_bytes(anchor[16..24].try_into().expect("epoch size"));
+    let secret = anchor[96..128].try_into().expect("recovery secret size");
+    let credentials = installation_update::load(installation)?;
+    let grant = credentials
+        .get(device)
+        .ok_or("installation has no grant for the staged device")?;
+    let grant_bytes = grant
+        .device_grant_json()
+        .ok_or("staged device grant must be signed")?;
+    let signed: keyferry_gateway::DeviceGrantV1 =
+        serde_json::from_slice(grant_bytes).map_err(|_| "staged device grant must be signed")?;
+    let link = Zeroizing::new(
+        derive_device_link_secret(
+            secret,
+            &owner,
+            &device,
+            epoch,
+            grant.installation_spki_der(),
+        )
+        .map_err(|_| "invalid staged device authority")?,
+    );
+    let route = Zeroizing::new(
+        derive_route_proof_secret(secret, &owner, &device, epoch, &grant.installation_id())
+            .map_err(|_| "invalid staged device authority")?,
+    );
+    if grant.owner_id() != owner
+        || signed.authority_epoch != epoch
+        || Sha256::digest(grant.owner_ca_der()).as_slice() != &anchor[64..96]
+        || *link != grant.device_link_secret()
+        || *route != grant.route_proof_secret()
+    {
+        return Err("installation grant does not match the staged device");
+    }
+    Ok(Sha256::digest(grant_bytes).into())
+}
+
 fn validate_installation_upgrade(existing: &Path, candidate: &Path) -> Result<(), &'static str> {
     let existing = InstallationCredentialSet::load(existing)
         .map_err(|_| "existing installation credential directory is invalid")?;
     let candidate = InstallationCredentialSet::load(candidate)
         .map_err(|_| "candidate installation credential directory is invalid")?;
+    validate_installation_expansion(&existing, &candidate)
+}
+
+fn validate_installation_expansion(
+    existing: &InstallationCredentialSet,
+    candidate: &InstallationCredentialSet,
+) -> Result<(), &'static str> {
+    if existing.retired_devices() != candidate.retired_devices() {
+        return Err("candidate must preserve all retired devices");
+    }
     if candidate.len() < existing.len() {
         return Err("candidate installation removes a device grant");
     }
@@ -560,20 +662,7 @@ fn validate_installation_upgrade(existing: &Path, candidate: &Path) -> Result<()
             return Err("candidate installation changes existing authority material");
         }
     }
-    let Some(reference) = existing.iter().next() else {
-        return Err("existing installation credential directory is invalid");
-    };
-    if candidate.iter().any(|credential| {
-        credential.owner_id() != reference.owner_id()
-            || credential.installation_id() != reference.installation_id()
-            || credential.owner_ca_der() != reference.owner_ca_der()
-            || credential.installation_spki_der() != reference.installation_spki_der()
-            || credential.installation_key_der() != reference.installation_key_der()
-            || credential.desktop_server_certificate_der()
-                != reference.desktop_server_certificate_der()
-            || credential.desktop_client_certificate_der()
-                != reference.desktop_client_certificate_der()
-    }) {
+    if !existing.same_identity(candidate) {
         return Err("candidate installation changes computer identity");
     }
     Ok(())
@@ -607,11 +696,26 @@ fn validate_installation_revocation(
         .map_err(|_| "existing installation credential directory is invalid")?;
     let candidate = InstallationCredentialSet::load(candidate)
         .map_err(|_| "candidate installation credential directory is invalid")?;
-    if existing.get(device).is_none()
+    validate_revocation(&existing, &candidate, device)
+}
+
+fn validate_revocation(
+    existing: &InstallationCredentialSet,
+    candidate: &InstallationCredentialSet,
+    device: [u8; 16],
+) -> Result<(), &'static str> {
+    let mut retired = existing.retired_devices().to_vec();
+    retired.push(device);
+    retired.sort_unstable();
+    retired.dedup();
+    if candidate.retired_devices() != retired
         || candidate.get(device).is_some()
-        || existing.len() != candidate.len() + 1
+        || existing.len() != candidate.len() + usize::from(existing.get(device).is_some())
     {
         return Err("candidate must remove exactly the selected device grant");
+    }
+    if !existing.same_identity(candidate) {
+        return Err("candidate installation changes computer identity");
     }
     for after in candidate.iter() {
         if !existing
@@ -1400,11 +1504,8 @@ fn revoke_device_from_installation(
 ) -> Result<(), &'static str> {
     let credentials = InstallationCredentialSet::load(existing)
         .map_err(|_| "existing installation credential directory is invalid")?;
-    if credentials.len() < 2 {
-        return Err("revocation requires at least one retained device grant");
-    }
     let reduced = owner_kit::without_device(&credentials, device)
-        .map_err(|_| "device is not granted to this installation")?;
+        .map_err(|_| "could not retire this device on the installation")?;
     publish_installation_generation(output, &reduced, |staged| {
         validate_installation_revocation(existing, staged, device)
     })
@@ -4087,6 +4188,212 @@ mod tests {
         publish_new_installation(&source, &destination).unwrap();
         assert!(!source.exists());
         assert_eq!(fs::read(destination.join("synthetic")).unwrap(), b"staged");
+    }
+
+    mod installation_update_regressions {
+        use super::*;
+
+        #[test]
+        fn retired_device_cannot_return_via_ordinary_upgrade() {
+            let fixture = ExpansionFixture::new();
+            let stale = fixture.root.0.join("stale");
+            copy_fixture(&fixture.existing, &stale);
+            let retired = InstallationCredentialSet::load(&fixture.existing)
+                .unwrap()
+                .iter()
+                .next()
+                .unwrap()
+                .device_id();
+            installation_update::publish(&fixture.existing, None, Some(retired), |_| Ok(()))
+                .unwrap();
+            assert_eq!(
+                validate_installation_upgrade(&fixture.existing, &stale),
+                Err("candidate must preserve all retired devices")
+            );
+            assert!(installation_update::publish(
+                &fixture.existing,
+                Some(&stale),
+                None,
+                |_| Ok(())
+            )
+            .is_err());
+            let fresh = fixture.root.0.join("fresh");
+            fixture
+                .grant(
+                    &fixture.existing,
+                    &fresh,
+                    fixture.added,
+                    EXPANSION_PASSPHRASE,
+                )
+                .0
+                .unwrap();
+            installation_update::publish(&fixture.existing, Some(&fresh), None, |_| Ok(()))
+                .unwrap();
+            let set = InstallationCredentialSet::load(&fixture.existing).unwrap();
+            assert_eq!(set.retired_devices(), &[retired]);
+            assert!(set.get(retired).is_none());
+            assert_eq!(set.len(), 2);
+        }
+
+        #[test]
+        fn retirement_covers_independent_single_grant_holder() {
+            let fixture = ExpansionFixture::new();
+            let retired = keyferry_gateway::InstallationCredentials::load(&fixture.singleton)
+                .unwrap()
+                .device_id();
+            let other = fixture.root.0.join("other-holder");
+            issue_installation_for_device(
+                &fixture.kit,
+                retired,
+                &other,
+                &mut ExpansionFixture::input(),
+            )
+            .unwrap();
+            let first = InstallationCredentialSet::load(&fixture.existing).unwrap();
+            let second = InstallationCredentialSet::load(&other).unwrap();
+            assert!(!first.same_identity(&second));
+            assert!(first.get(retired).is_some() && second.get(retired).is_some());
+            for holder in [&fixture.existing, &other] {
+                installation_update::publish(holder, None, Some(retired), |_| Ok(())).unwrap();
+                // Same command can be retried after interruption.
+                installation_update::publish(holder, None, Some(retired), |_| {
+                    panic!("already retired")
+                })
+                .unwrap();
+            }
+            let first = InstallationCredentialSet::load(&fixture.existing).unwrap();
+            let second = InstallationCredentialSet::load(&other).unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!(second.len(), 0);
+            assert!(second.get(retired).is_none() && first.get(retired).is_none());
+            let new = fixture.root.0.join("new-grant");
+            fixture
+                .grant(&other, &new, fixture.added, EXPANSION_PASSPHRASE)
+                .0
+                .unwrap();
+            installation_update::publish(&other, Some(&new), None, |_| Ok(())).unwrap();
+            let second = InstallationCredentialSet::load(&other).unwrap();
+            assert_eq!(second.retired_devices(), &[retired]);
+            assert!(second.get(fixture.added).is_some());
+        }
+
+        #[test]
+        fn credential_publish_preserves_live_generation_until_commit() {
+            let fixture = ExpansionFixture::new();
+            let stale = fixture.root.0.join("stale");
+            copy_fixture(&fixture.existing, &stale);
+            let retired = InstallationCredentialSet::load(&fixture.existing)
+                .unwrap()
+                .iter()
+                .next()
+                .unwrap()
+                .device_id();
+            let before =
+                fs::read(fixture.existing.join(keyferry_gateway::INSTALLATION_MARKER)).unwrap();
+            assert_eq!(
+                installation_update::publish(&fixture.existing, None, Some(retired), |stage| {
+                    assert!(stage.is_dir());
+                    assert_eq!(
+                        InstallationCredentialSet::load(&fixture.existing)
+                            .unwrap()
+                            .len(),
+                        2
+                    );
+                    Err("simulated interruption before activation")
+                }),
+                Err("simulated interruption before activation")
+            );
+            assert_eq!(
+                fs::read(fixture.existing.join(keyferry_gateway::INSTALLATION_MARKER)).unwrap(),
+                before
+            );
+            installation_update::publish(&fixture.existing, None, Some(retired), |_| Ok(()))
+                .unwrap();
+            // A service verification failure cannot use the old bundle as a rollback.
+            assert!(installation_update::publish(
+                &fixture.existing,
+                Some(&stale),
+                None,
+                |_| Ok(())
+            )
+            .is_err());
+            assert_eq!(
+                InstallationCredentialSet::load(&fixture.existing)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        #[test]
+        fn credential_publish_uses_the_validated_snapshot() {
+            let fixture = ExpansionFixture::new();
+            let candidate = fixture.root.0.join("candidate");
+            let retired = InstallationCredentialSet::load(&fixture.existing)
+                .unwrap()
+                .iter()
+                .next()
+                .unwrap()
+                .device_id();
+            revoke_device_from_installation(&fixture.existing, retired, &candidate).unwrap();
+            installation_update::publish(
+                &fixture.existing,
+                Some(&candidate),
+                Some(retired),
+                |stage| {
+                    assert!(InstallationCredentialSet::load(stage)
+                        .unwrap()
+                        .get(retired)
+                        .is_none());
+                    // Replace the caller's candidate with the original grants after validation.
+                    fs::rename(&candidate, fixture.root.0.join("original-candidate")).unwrap();
+                    copy_fixture(&fixture.existing, &candidate);
+                    assert!(InstallationCredentialSet::load(&candidate)
+                        .unwrap()
+                        .get(retired)
+                        .is_some());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(InstallationCredentialSet::load(&fixture.existing)
+                .unwrap()
+                .get(retired)
+                .is_none());
+        }
+
+        #[test]
+        fn verify_revocation_refuses_matching_pre_revocation_credentials() {
+            let fixture = ExpansionFixture::new();
+            let retired = keyferry_gateway::InstallationCredentials::load(&fixture.singleton)
+                .unwrap()
+                .device_id();
+            let args = [
+                "verify-installation-revoked".to_owned(),
+                "--input".to_owned(),
+                fixture.existing.display().to_string(),
+                "--device".to_owned(),
+                format_uuid(&retired),
+            ];
+            assert_eq!(
+                run(
+                    &args,
+                    Path::new("unused"),
+                    &mut io::empty(),
+                    &mut Vec::new()
+                ),
+                Err("the installed device grant has not been retired")
+            );
+            installation_update::publish(&fixture.existing, None, Some(retired), |_| Ok(()))
+                .unwrap();
+            run(
+                &args,
+                Path::new("unused"),
+                &mut io::empty(),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        }
     }
 
     #[test]

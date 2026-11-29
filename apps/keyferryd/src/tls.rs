@@ -6511,8 +6511,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[ignore = "requires the synthetic installation generations from the X4 provisioning check"]
-    async fn revoked_x4_grant_cannot_authenticate_and_other_stick_still_works() {
+    async fn retired_x4_is_refused_by_restarted_tls_and_tailnet_holder() {
+        use axum::{
+            body::Body,
+            extract::ConnectInfo,
+            http::{Request, StatusCode},
+        };
         use keyferry_protocol::firmware_identity::BOARD_X4_CLASSIC;
+        use tower_service::Service as _;
         let before = InstallationTlsSecretSet::load(PathBuf::from(
             std::env::var_os("KEYFERRY_X4C_BEFORE").unwrap(),
         ))
@@ -6564,7 +6570,45 @@ pub(crate) mod tests {
             BOARD_X4_CLASSIC
         );
 
-        let router = MultiTlsRouter::new(&after, after.transports().unwrap()).unwrap();
+        let transports = after.transports().unwrap();
+        let holder = crate::Daemon::with_tls_transports(
+            crate::MemoryTokenStore::new("test-token-123456"),
+            transports
+                .iter()
+                .cloned()
+                .map(|transport| {
+                    (
+                        uuid::Uuid::from_bytes(transport.device_id()).to_string(),
+                        "Fixture".to_owned(),
+                        transport,
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        holder.enable_tailnet_forwarding(&after).unwrap();
+        let mut remote = holder.owner_remote_router();
+        let response = remote
+            .call(
+                Request::builder()
+                    .uri(format!(
+                        "/v2/devices/{}/route-proof?nonce={}",
+                        uuid::Uuid::from_bytes(x4_id),
+                        "01".repeat(32)
+                    ))
+                    .extension(ConnectInfo(crate::RemoteTlsPeer {
+                        installation_id: [8; 16],
+                        address: "192.0.2.1:12345".parse().unwrap(),
+                        control_port: 18044,
+                    }))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let router = MultiTlsRouter::new(&after, transports).unwrap();
         let (host, stick) = duplex(8192);
         let (refused, client) = tokio::join!(
             router.accept_stream_on(host, TlsLinkPath::Wifi),

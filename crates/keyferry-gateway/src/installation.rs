@@ -8,7 +8,13 @@ use ring::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fmt, fs, io, io::Read as _, path::Path};
+use std::{
+    collections::HashSet,
+    fmt, fs, io,
+    io::Read as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use x509_parser::parse_x509_certificate;
 
 const MAX_KEY_BYTES: usize = 512;
@@ -18,12 +24,39 @@ const MAX_INSTALLATION_MANIFEST_BYTES: usize = 16 * 1024;
 const MAX_GRANT_BYTES: usize = 8 * 1024;
 pub const MAX_INSTALLATION_DEVICES: usize = 8;
 const INSTALLATION_SCHEMA_V3: u8 = 3;
+const INSTALLATION_SELECTOR_SCHEMA: u8 = 4;
 const DEVICE_GRANT_SCHEMA_V1: u8 = 1;
 const DEVICE_GRANT_DOMAIN: &str = "keyferry-device-installation-grant-v1";
 
 #[derive(Clone, Debug)]
 pub struct InstallationCredentialSet {
     credentials: Vec<InstallationCredentials>,
+    retired: Vec<[u8; 16]>,
+    identity: Arc<InstallationIdentity>,
+}
+
+pub const INSTALLATION_MARKER: &str = "installation-v3.json";
+
+/// The stable installed directory selects one immutable credential generation.
+/// Older versions reject this marker instead of reopening the original grants.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationSelection {
+    schema_version: u8,
+    generation: String,
+}
+
+impl InstallationSelection {
+    pub fn new(generation: [u8; 16]) -> Self {
+        Self {
+            schema_version: INSTALLATION_SELECTOR_SCHEMA,
+            generation: hex(&generation),
+        }
+    }
+
+    pub fn directory(&self, root: &Path) -> PathBuf {
+        root.join(format!(".generation-{}", self.generation))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +71,8 @@ pub struct InstallationManifestV3 {
     pub owner_id_hex: String,
     pub installation_id_hex: String,
     pub devices: Vec<InstallationDeviceV3>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_device_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -125,13 +160,51 @@ impl InstallationCredentialSet {
     /// material is an error and the loader never falls back to singleton credentials.
     pub fn load(root: impl AsRef<Path>) -> io::Result<Self> {
         let root = root.as_ref();
-        let marker = root.join("installation-v3.json");
-        if !marker.exists() {
-            return Ok(Self {
-                credentials: vec![InstallationCredentials::load(root)?],
-            });
+        let marker = read_installation_marker(root)?;
+        match marker.as_deref() {
+            None => Self::load_singleton(root),
+            Some(bytes) => match selected_generation(root, bytes)? {
+                Some(generation) => {
+                    let bytes = read_bounded_nosymlink(
+                        &generation.join(INSTALLATION_MARKER),
+                        MAX_INSTALLATION_MANIFEST_BYTES,
+                    )?;
+                    load_v3(&generation, &bytes)
+                }
+                None => load_v3(root, bytes),
+            },
         }
-        load_v3(root, &marker)
+    }
+
+    fn load_singleton(root: &Path) -> io::Result<Self> {
+        let grant = InstallationCredentials::load_legacy(root)?;
+        let identity = Arc::clone(&grant.identity);
+        Ok(Self {
+            credentials: vec![grant],
+            retired: Vec::new(),
+            identity,
+        })
+    }
+
+    pub fn generation_directory(root: &Path) -> io::Result<PathBuf> {
+        if let Some(bytes) = read_installation_marker(root)? {
+            if let Some(generation) = selected_generation(root, &bytes)? {
+                return Ok(generation);
+            }
+        }
+        Ok(root.to_owned())
+    }
+
+    pub fn retired_devices(&self) -> &[[u8; 16]] {
+        &self.retired
+    }
+
+    pub fn identity(&self) -> &InstallationIdentity {
+        &self.identity
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.identity == other.identity
     }
 
     #[must_use]
@@ -157,31 +230,73 @@ impl InstallationCredentialSet {
     }
 }
 
-#[derive(Clone)]
-pub struct InstallationCredentials {
+fn read_installation_marker(root: &Path) -> io::Result<Option<Vec<u8>>> {
+    require_real_directory(root)?;
+    let path = root.join(INSTALLATION_MARKER);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => read_bounded_nosymlink(&path, MAX_INSTALLATION_MANIFEST_BYTES).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn selected_generation(root: &Path, bytes: &[u8]) -> io::Result<Option<PathBuf>> {
+    let version: InstallationManifestVersion = serde_json::from_slice(bytes)
+        .map_err(|_| invalid_error("installation activation marker is invalid"))?;
+    if version.schema_version != INSTALLATION_SELECTOR_SCHEMA {
+        return Ok(None);
+    }
+    let selection: InstallationSelection = serde_json::from_slice(bytes)
+        .map_err(|_| invalid_error("installation generation selection is invalid"))?;
+    let id = parse_hex_array::<16>(&selection.generation, "generation ID")?;
+    if selection.generation != hex(&id) {
+        return invalid("installation generation ID is not canonical");
+    }
+    let directory = selection.directory(root);
+    require_real_directory(&directory)?;
+    Ok(Some(directory))
+}
+
+#[derive(Eq, PartialEq)]
+pub struct InstallationIdentity {
     owner_id: [u8; 16],
-    device_id: [u8; 16],
     installation_id: [u8; 16],
     owner_ca_der: Vec<u8>,
     installation_spki_der: Vec<u8>,
     installation_key_der: Vec<u8>,
-    device_server_certificate_der: Vec<u8>,
     desktop_server_certificate_der: Vec<u8>,
     desktop_client_certificate_der: Vec<u8>,
+    desktop_server_name: String,
+}
+
+impl fmt::Debug for InstallationIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InstallationIdentity")
+            .field("owner_id", &self.owner_id)
+            .field("installation_id", &self.installation_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub struct InstallationCredentials {
+    identity: Arc<InstallationIdentity>,
+    device_id: [u8; 16],
+    device_server_certificate_der: Vec<u8>,
     device_link_secret: [u8; 32],
     route_proof_secret: [u8; 32],
     device_grant_json: Option<Vec<u8>>,
     device_server_name: String,
-    desktop_server_name: String,
 }
 
 impl fmt::Debug for InstallationCredentials {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("InstallationCredentials")
-            .field("owner_id", &self.owner_id)
+            .field("owner_id", &self.owner_id())
             .field("device_id", &self.device_id)
-            .field("installation_id", &self.installation_id)
+            .field("installation_id", &self.installation_id())
             .field("installation_key_der", &"[secret key elided]")
             .field("device_link_secret", &"[secret elided]")
             .field("route_proof_secret", &"[secret elided]")
@@ -192,6 +307,14 @@ impl fmt::Debug for InstallationCredentials {
 impl InstallationCredentials {
     pub fn load(root: impl AsRef<Path>) -> io::Result<Self> {
         let root = root.as_ref();
+        let mut set = InstallationCredentialSet::load(root)?;
+        if set.len() != 1 {
+            return invalid("installation does not contain exactly one device");
+        }
+        Ok(set.credentials.remove(0))
+    }
+
+    fn load_legacy(root: &Path) -> io::Result<Self> {
         let owner_id = read_fixed::<16>(&root.join("owner-id.bin"))?;
         let device_id = read_fixed::<16>(&root.join("device-id.bin"))?;
         let installation_id = read_fixed::<16>(&root.join("installation-id.bin"))?;
@@ -237,51 +360,53 @@ impl InstallationCredentials {
         }
 
         Ok(Self {
-            owner_id,
+            identity: Arc::new(InstallationIdentity {
+                owner_id,
+                installation_id,
+                owner_ca_der,
+                installation_spki_der,
+                installation_key_der,
+                desktop_server_certificate_der,
+                desktop_client_certificate_der,
+                desktop_server_name: installation_gateway_name(&installation_id)
+                    .map_err(|_| invalid_error("installation identity is invalid"))?,
+            }),
             device_id,
-            installation_id,
-            owner_ca_der,
-            installation_spki_der,
-            installation_key_der,
             device_server_certificate_der,
-            desktop_server_certificate_der,
-            desktop_client_certificate_der,
             device_link_secret,
             route_proof_secret,
             device_grant_json: None,
             device_server_name: device_gateway_name(&device_id)
                 .map_err(|_| invalid_error("device identity is invalid"))?,
-            desktop_server_name: installation_gateway_name(&installation_id)
-                .map_err(|_| invalid_error("installation identity is invalid"))?,
         })
     }
 
     pub fn owner_id(&self) -> [u8; 16] {
-        self.owner_id
+        self.identity.owner_id()
     }
     pub fn device_id(&self) -> [u8; 16] {
         self.device_id
     }
     pub fn installation_id(&self) -> [u8; 16] {
-        self.installation_id
+        self.identity.installation_id()
     }
     pub fn owner_ca_der(&self) -> &[u8] {
-        &self.owner_ca_der
+        self.identity.owner_ca_der()
     }
     pub fn installation_spki_der(&self) -> &[u8] {
-        &self.installation_spki_der
+        self.identity.installation_spki_der()
     }
     pub fn installation_key_der(&self) -> &[u8] {
-        &self.installation_key_der
+        self.identity.installation_key_der()
     }
     pub fn device_server_certificate_der(&self) -> &[u8] {
         &self.device_server_certificate_der
     }
     pub fn desktop_server_certificate_der(&self) -> &[u8] {
-        &self.desktop_server_certificate_der
+        self.identity.desktop_server_certificate_der()
     }
     pub fn desktop_client_certificate_der(&self) -> &[u8] {
-        &self.desktop_client_certificate_der
+        self.identity.desktop_client_certificate_der()
     }
     pub fn device_link_secret(&self) -> [u8; 32] {
         self.device_link_secret
@@ -298,24 +423,53 @@ impl InstallationCredentials {
         &self.device_server_name
     }
     pub fn desktop_server_name(&self) -> &str {
+        self.identity.desktop_server_name()
+    }
+}
+
+impl InstallationIdentity {
+    pub fn owner_id(&self) -> [u8; 16] {
+        self.owner_id
+    }
+    pub fn installation_id(&self) -> [u8; 16] {
+        self.installation_id
+    }
+    pub fn owner_ca_der(&self) -> &[u8] {
+        &self.owner_ca_der
+    }
+    pub fn installation_spki_der(&self) -> &[u8] {
+        &self.installation_spki_der
+    }
+    pub fn installation_key_der(&self) -> &[u8] {
+        &self.installation_key_der
+    }
+    pub fn desktop_server_certificate_der(&self) -> &[u8] {
+        &self.desktop_server_certificate_der
+    }
+    pub fn desktop_client_certificate_der(&self) -> &[u8] {
+        &self.desktop_client_certificate_der
+    }
+    pub fn desktop_server_name(&self) -> &str {
         &self.desktop_server_name
     }
 }
 
-fn load_v3(root: &Path, marker: &Path) -> io::Result<InstallationCredentialSet> {
-    let marker_bytes = read_bounded_nosymlink(marker, MAX_INSTALLATION_MANIFEST_BYTES)?;
-    let version: InstallationManifestVersion = serde_json::from_slice(&marker_bytes)
-        .map_err(|_| invalid_error("schema-3 installation manifest is invalid"))?;
-    if version.schema_version != INSTALLATION_SCHEMA_V3 {
-        return invalid("installation-v3.json has an unsupported schema version");
-    }
-    let manifest: InstallationManifestV3 = serde_json::from_slice(&marker_bytes)
+fn load_v3(root: &Path, marker_bytes: &[u8]) -> io::Result<InstallationCredentialSet> {
+    let manifest: InstallationManifestV3 = serde_json::from_slice(marker_bytes)
         .map_err(|_| invalid_error("schema-3 installation manifest is invalid"))?;
     if manifest.schema_version != INSTALLATION_SCHEMA_V3
-        || manifest.devices.is_empty()
+        || (manifest.devices.is_empty() && manifest.retired_device_ids.is_empty())
         || manifest.devices.len() > MAX_INSTALLATION_DEVICES
     {
         return invalid("schema-3 installation manifest has an invalid device count");
+    }
+    let mut retired = Vec::with_capacity(manifest.retired_device_ids.len());
+    for name in &manifest.retired_device_ids {
+        let id = parse_hex_array::<16>(name, "retired device ID")?;
+        if id == [0; 16] || *name != hex(&id) || retired.last().is_some_and(|last| *last >= id) {
+            return invalid("retired device IDs must be nonzero, canonical and sorted");
+        }
+        retired.push(id);
     }
 
     let owner_id = parse_hex_array::<16>(&manifest.owner_id_hex, "owner ID")?;
@@ -359,8 +513,17 @@ fn load_v3(root: &Path, marker: &Path) -> io::Result<InstallationCredentialSet> 
         read_bounded_nosymlink(&root.join("desktop-server-cert.der"), MAX_CERTIFICATE_BYTES)?;
     let desktop_client_certificate_der =
         read_bounded_nosymlink(&root.join("desktop-client-cert.der"), MAX_CERTIFICATE_BYTES)?;
-    let desktop_server_name = installation_gateway_name(&installation_id)
-        .map_err(|_| invalid_error("installation identity is invalid"))?;
+    let identity = Arc::new(InstallationIdentity {
+        owner_id,
+        installation_id,
+        owner_ca_der: owner_ca_der.clone(),
+        installation_spki_der,
+        installation_key_der,
+        desktop_server_certificate_der,
+        desktop_client_certificate_der,
+        desktop_server_name: installation_gateway_name(&installation_id)
+            .map_err(|_| invalid_error("installation identity is invalid"))?,
+    });
 
     let devices_root = root.join("devices");
     require_real_directory(&devices_root)?;
@@ -370,6 +533,9 @@ fn load_v3(root: &Path, marker: &Path) -> io::Result<InstallationCredentialSet> 
         let device_id = parse_hex_array::<16>(&entry.device_id_hex, "device ID")?;
         if device_id.iter().all(|byte| *byte == 0) || entry.authority_epoch == 0 {
             return invalid("schema-3 device authority is invalid");
+        }
+        if retired.binary_search(&device_id).is_ok() {
+            return invalid("installation grants authority to a retired device");
         }
         let canonical_name = hex(&device_id);
         if entry.device_id_hex != canonical_name || !expected_names.insert(canonical_name.clone()) {
@@ -405,28 +571,21 @@ fn load_v3(root: &Path, marker: &Path) -> io::Result<InstallationCredentialSet> 
             device_id,
             entry.authority_epoch,
             installation_id,
-            &installation_spki_der,
+            identity.installation_spki_der(),
             &device_server_certificate_der,
             &device_link_secret,
             &route_proof_secret,
         )?;
 
         credentials.push(InstallationCredentials {
-            owner_id,
+            identity: Arc::clone(&identity),
             device_id,
-            installation_id,
-            owner_ca_der: owner_ca_der.clone(),
-            installation_spki_der: installation_spki_der.clone(),
-            installation_key_der: installation_key_der.clone(),
             device_server_certificate_der,
-            desktop_server_certificate_der: desktop_server_certificate_der.clone(),
-            desktop_client_certificate_der: desktop_client_certificate_der.clone(),
             device_link_secret,
             route_proof_secret,
             device_grant_json: Some(grant_bytes),
             device_server_name: device_gateway_name(&device_id)
                 .map_err(|_| invalid_error("device identity is invalid"))?,
-            desktop_server_name: desktop_server_name.clone(),
         });
     }
 
@@ -441,7 +600,11 @@ fn load_v3(root: &Path, marker: &Path) -> io::Result<InstallationCredentialSet> 
         }
     }
     credentials.sort_unstable_by_key(InstallationCredentials::device_id);
-    Ok(InstallationCredentialSet { credentials })
+    Ok(InstallationCredentialSet {
+        credentials,
+        retired,
+        identity,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -803,6 +966,7 @@ mod tests {
                 owner_id_hex: hex(&self.owner_id),
                 installation_id_hex: hex(&self.installation_id),
                 devices,
+                retired_device_ids: Vec::new(),
             };
             fs::write(
                 self.root.0.join("installation-v3.json"),

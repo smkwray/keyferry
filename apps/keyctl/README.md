@@ -92,6 +92,48 @@ Wi-Fi policy and owner administration use `keyferry-pairing`; `keyferry-pairing 
 
 Before a Wi-Fi policy operation over USB, pause the board on the controller that holds it with `keyctl maintenance DEVICE begin`, and run `keyctl maintenance DEVICE finish` afterwards, even when the helper fails. Beginning maintenance interrupts the link and clears any published USB file. Policy files hold Wi-Fi passwords: keep them private and never print them. The setup commands create credentials and bootstrap files; they do not install or flash firmware.
 
+### Revoke a lost or suspect X4 Classic
+
+Find its device UUID in your owner kit or a controller's device list. Run the following from the
+current extracted controller release on **every computer ever authorized for that X4**, including
+computers that could hold it for another controller over Tailscale. Use the same UUID each time.
+Keep any computer you have yet to update disconnected from Wi-Fi, Ethernet, Bluetooth and Tailscale.
+Mark each controller complete only after it verifies removal.
+Other boards keep their grants. A computer whose only grant was for the retired X4 stops serving.
+
+Windows PowerShell:
+
+```powershell
+$device = 'DEVICE-UUID'
+$release = @{
+    ControllerExecutable = '.\keyferry.exe'
+    DaemonExecutable = '.\keyferryd.exe'
+    PairingExecutable = '.\keyferry-pairing.exe'
+    CliExecutable = '.\keyctl.exe'
+    RevokeDevice = $device
+}
+.\install.ps1 @release -Mode Plan
+.\install.ps1 @release -Mode Apply
+.\install.ps1 @release -Mode Verify
+```
+
+macOS Terminal:
+
+```sh
+device='DEVICE-UUID'
+sh ./install.sh --controller ./Keyferry.app --revoke-device "$device" --mode Plan
+sh ./install.sh --controller ./Keyferry.app --revoke-device "$device" --mode Apply
+sh ./install.sh --controller ./Keyferry.app --revoke-device "$device" --mode Verify
+```
+
+If Apply was interrupted, run it again. If a disconnected computer reports a missing network
+listener, check removal locally before reconnecting, then finish Verify. On Windows run
+`& "$env:LOCALAPPDATA\Programs\Keyferry\keyferry-pairing.exe" verify-installation-revoked --input "$env:LOCALAPPDATA\keyferry\installation" --device $device`.
+On macOS run
+`~/Applications/Keyferry.app/Contents/MacOS/keyferry-pairing verify-installation-revoked --input "$HOME/Library/Application Support/keyferry/installation" --device "$device"`.
+Keep the updated Keyferry state when restoring backups. Use a new device identity if you provision a
+replacement board.
+
 ## Controller network
 
 The controller service looks for boards on every active private home or office network, never on Tailscale or other point-to-point links, and also finds nearby boards over Bluetooth. Installer options narrow both:

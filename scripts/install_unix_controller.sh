@@ -115,20 +115,18 @@ daemon_stderr="$log_root/keyferryd.stderr.log"
 stage=
 transaction_rollback=
 launch_agent_backup=
-credential_stage=
-credential_backup=
-credential_upgrade=false
 plist_stage=
-install_lock=
-lock_owned=false
 apply_started=false
+credential_commit_attempted=false
+generation_before=
 apply_succeeded=false
 old_app_displaced=false
 new_app_published=false
 had_installed_app=false
-had_installed_installation=false
 had_launch_agent=false
 launch_agent_was_loaded=false
+launch_agent_was_disabled=false
+launch_agent_disabled_for_update=false
 
 for executable in "$source_controller" "$source_daemon" "$source_ble_bridge" "$source_pairing" "$source_cli"; do
     [ -f "$executable" ] && [ -x "$executable" ] || {
@@ -147,11 +145,13 @@ if [ -n "$installation" ]; then
         exit 1
     }
 fi
-if [ -n "$revoke_device" ]; then
-    [ -n "$installation" ] && [ -d "$installed_installation" ] || usage
-    if [ "$mode" = Plan ]; then
+if [ -n "$revoke_device" ] && [ "$mode" = Plan ]; then
+    if [ -n "$installation" ]; then
         "$source_pairing" validate-installation-revocation --existing "$installed_installation" \
             --candidate "$installation" --device "$revoke_device" >/dev/null
+    else
+        "$source_pairing" plan-installation-revocation --input "$installed_installation" \
+            --device "$revoke_device" >/dev/null
     fi
 fi
 
@@ -194,12 +194,26 @@ stop_installed_service() {
         sleep 0.2
         stop_attempts=$((stop_attempts + 1))
     done
+    if launchctl print "$launch_domain/$launch_label" >/dev/null 2>&1 ||
+       pgrep -f "$installed_daemon" >/dev/null 2>&1; then
+        echo "the previous Keyferry service has not stopped" >&2
+        return 1
+    fi
 }
 
 cleanup() {
     status=$?
     trap - EXIT HUP INT TERM
-    if [ "$apply_started" = true ] && [ "$apply_succeeded" != true ]; then
+    allow_program_rollback=true
+    if [ "$credential_commit_attempted" = true ] && [ -d "$installed_installation" ]; then
+        # Keep the programs that understand the committed generation.
+        if ! active=$("$installed_pairing" installation-generation --input "$installed_installation") ||
+           [ "$active" != "$generation_before" ]; then
+            allow_program_rollback=false
+        fi
+    fi
+    if [ "$apply_started" = true ] && [ "$apply_succeeded" != true ] &&
+       [ "$allow_program_rollback" = true ]; then
         stop_installed_service
         [ "$installed_app" = "$HOME/Applications/Keyferry.app" ] || exit 90
         if [ "$new_app_published" = true ]; then
@@ -213,14 +227,8 @@ cleanup() {
         else
             rm -f -- "$launch_agent"
         fi
-        if [ "$had_installed_installation" != true ] && [ -d "$installed_installation" ]; then
-            [ "$installed_installation" = "$HOME/Library/Application Support/keyferry/installation" ] || exit 90
-            rm -rf -- "$installed_installation"
-        fi
-        if [ -n "$credential_backup" ] && [ -d "$credential_backup" ]; then
-            [ "$installed_installation" = "$HOME/Library/Application Support/keyferry/installation" ] || exit 90
-            rm -rf -- "$installed_installation"
-            mv -- "$credential_backup" "$installed_installation"
+        if [ "$launch_agent_disabled_for_update" = true ] && [ "$launch_agent_was_disabled" = false ]; then
+            launchctl enable "$launch_domain/$launch_label"
         fi
         if [ "$launch_agent_was_loaded" = true ] && [ -f "$launch_agent" ]; then
             if ! launchctl bootstrap "$launch_domain" "$launch_agent" 2>/dev/null; then
@@ -228,9 +236,6 @@ cleanup() {
                 status=91
             fi
         fi
-    fi
-    if [ -n "$credential_stage" ] && [ -d "$credential_stage" ]; then
-        case "$credential_stage" in "$state_root"/.installation.*) rm -rf -- "$credential_stage" ;; *) exit 90 ;; esac
     fi
     if [ -n "$plist_stage" ] && [ -f "$plist_stage" ]; then
         case "$plist_stage" in "$state_root"/.keyferryd.plist.*) rm -f -- "$plist_stage" ;; *) exit 90 ;; esac
@@ -240,13 +245,6 @@ cleanup() {
     fi
     if [ -n "$transaction_rollback" ] && [ -d "$transaction_rollback" ]; then
         case "$transaction_rollback" in "$install_parent"/.Keyferry.app.rollback.*) rm -rf -- "$transaction_rollback" ;; *) exit 90 ;; esac
-    fi
-    if [ "$lock_owned" = true ] && [ -d "$install_lock" ]; then
-        [ "$install_lock" = "$state_root/.install.lock" ] || exit 90
-        rmdir -- "$install_lock" || {
-            echo "could not release the Keyferry installer lock" >&2
-            status=92
-        }
     fi
     exit "$status"
 }
@@ -258,9 +256,10 @@ trap 'exit 143' TERM
 
 installation_hash='authorize this computer in the Keyferry app'
 [ ! -d "$installed_installation" ] || installation_hash='existing credentials unchanged'
-if [ -n "$installation" ]; then
+if [ -n "$installation" ] && [ "$mode" != Apply ]; then
     "$source_pairing" validate-installation --input "$installation" >/dev/null
-    installation_hash=$(tree_hash "$installation")
+    source_generation=$("$source_pairing" installation-generation --input "$installation")
+    installation_hash=$(tree_hash "$source_generation")
 fi
 controller_hash=$(hash_file "$source_controller")
 daemon_hash=$(hash_file "$source_daemon")
@@ -313,24 +312,22 @@ if [ "$mode" = Apply ]; then
     mkdir -p "$install_parent" "$state_root" "$launch_agents" "$log_root"
     chmod 700 "$state_root"
     chmod 700 "$log_root"
-    install_lock="$state_root/.install.lock"
-    if ! mkdir "$install_lock"; then
-        echo "another Keyferry installation is already in progress" >&2
-        exit 1
+    if [ "${KEYFERRY_INSTALL_LOCK_PID:-}" != "$$" ]; then
+        set -- --controller "$controller" --bluetooth "$bluetooth" --mode Apply
+        for name in $lan_interfaces; do set -- "$@" --lan-interface "$name"; done
+        [ -z "$installation" ] || set -- "$@" --installation "$installation"
+        [ -z "$revoke_device" ] || set -- "$@" --revoke-device "$revoke_device"
+        exec "$source_pairing" with-install-lock "$state_root/.install-file.lock" /bin/sh "$0" "$@"
     fi
-    lock_owned=true
-    if [ -n "$revoke_device" ]; then
-        "$source_pairing" validate-installation-revocation --existing "$installed_installation" \
-            --candidate "$installation" --device "$revoke_device" >/dev/null
-        credential_upgrade=true
-    elif [ -n "$installation" ] && [ -d "$installed_installation" ] &&
-       [ "$(tree_hash "$installed_installation")" != "$installation_hash" ]; then
-        # Only a validated expansion of this computer's own identity may replace it.
-        "$source_pairing" validate-installation-upgrade             --existing "$installed_installation" --candidate "$installation" >/dev/null || {
-            echo "installed identity differs; refusing to replace this computer's authority" >&2
-            exit 1
-        }
-        credential_upgrade=true
+    if [ -d "$installed_installation" ]; then
+        generation_before=$("$source_pairing" installation-generation --input "$installed_installation")
+    else
+        for interrupted in "$state_root"/.installation.previous.*; do
+            if [ -e "$interrupted" ]; then
+                echo "a previous installer left an incomplete credential update; recover it offline" >&2
+                exit 1
+            fi
+        done
     fi
 
     stage=$(mktemp -d "$install_parent/.keyferry-install.XXXXXX")
@@ -343,11 +340,9 @@ if [ "$mode" = Apply ]; then
     [ "$(hash_file "$stage/Keyferry.app/Contents/MacOS/keyctl")" = "$cli_hash" ]
 
     had_installed_app=false
-    had_installed_installation=false
     had_launch_agent=false
     launch_agent_was_loaded=false
     [ -d "$installed_app" ] && had_installed_app=true
-    [ -d "$installed_installation" ] && had_installed_installation=true
     if [ -f "$launch_agent" ]; then
         had_launch_agent=true
         launch_agent_backup="$stage/launch-agent.previous.plist"
@@ -355,6 +350,11 @@ if [ "$mode" = Apply ]; then
     fi
     if launchctl print "$launch_domain/$launch_label" >/dev/null 2>&1; then
         launch_agent_was_loaded=true
+    fi
+    if launchctl print-disabled "$launch_domain" |
+        awk -v label="\"$launch_label\"" '$1 == label && ($3 == "disabled" || $3 == "true") {found = 1}
+                  END {exit !found}'; then
+        launch_agent_was_disabled=true
     fi
     if [ "$launch_agent_was_loaded" = true ] && [ "$had_launch_agent" != true ]; then
         echo "the existing loaded Keyferry launch agent has no restorable plist" >&2
@@ -367,6 +367,9 @@ if [ "$mode" = Apply ]; then
     }
     apply_started=true
 
+    # Prevent another local client from starting the previous service before commit.
+    launchctl disable "$launch_domain/$launch_label"
+    launch_agent_disabled_for_update=true
     stop_installed_service
     if [ -d "$installed_app" ]; then
         mv -- "$installed_app" "$transaction_rollback"
@@ -374,24 +377,6 @@ if [ "$mode" = Apply ]; then
     fi
     mv -- "$stage/Keyferry.app" "$installed_app"
     new_app_published=true
-
-    if [ -n "$installation" ] && [ ! -d "$installed_installation" ]; then
-        credential_stage=$(mktemp -d "$state_root/.installation.XXXXXX")
-        ditto "$installation" "$credential_stage/installation"
-        mv -- "$credential_stage/installation" "$installed_installation"
-        rmdir -- "$credential_stage"
-        credential_stage=
-    elif [ "$credential_upgrade" = true ]; then
-        credential_stage=$(mktemp -d "$state_root/.installation.XXXXXX")
-        ditto "$installation" "$credential_stage/installation"
-        [ "$(tree_hash "$credential_stage/installation")" = "$installation_hash" ] || exit 1
-        credential_backup="$state_root/.installation.previous.$$"
-        mv -- "$installed_installation" "$credential_backup"
-        mv -- "$credential_stage/installation" "$installed_installation"
-        rmdir -- "$credential_stage"
-        credential_stage=
-    fi
-    [ ! -d "$installed_installation" ] || chmod -R go-rwx "$installed_installation"
 
     plist_stage="$state_root/.keyferryd.plist.$$"
     plutil -create xml1 "$plist_stage"
@@ -422,6 +407,14 @@ if [ "$mode" = Apply ]; then
     install -m 600 "$plist_stage" "$launch_agent"
     rm -f -- "$plist_stage"
     plist_stage=
+    if [ -n "$installation" ] || [ -n "$revoke_device" ]; then
+        set -- apply-installation-update --existing "$installed_installation"
+        [ -z "$installation" ] || set -- "$@" --candidate "$installation"
+        [ -z "$revoke_device" ] || set -- "$@" --device "$revoke_device"
+        credential_commit_attempted=true
+        "$installed_pairing" "$@"
+    fi
+    launchctl enable "$launch_domain/$launch_label"
     launchctl bootstrap "$launch_domain" "$launch_agent"
 fi
 
@@ -431,13 +424,22 @@ codesign --verify --deep --strict "$installed_app"
 [ "$(hash_file "$installed_ble_bridge")" = "$ble_bridge_hash" ] || exit 1
 [ "$(hash_file "$installed_pairing")" = "$pairing_hash" ] || exit 1
 [ "$(hash_file "$installed_cli")" = "$cli_hash" ] || exit 1
-[ -z "$installation" ] || [ "$(tree_hash "$installed_installation")" = "$installation_hash" ] || {
-    echo "installed identity does not match the requested installation credentials" >&2
-    exit 1
-}
-# Until the app authorizes this computer, its daemon waits without opening listeners.
+if [ "$mode" = Verify ] && [ -n "$installation" ]; then
+    installed_generation=$("$installed_pairing" installation-generation --input "$installed_installation")
+    [ "$(tree_hash "$installed_generation")" = "$installation_hash" ] || {
+        echo "installed identity does not match the requested installation credentials" >&2
+        exit 1
+    }
+fi
+if [ -n "$revoke_device" ]; then
+    "$installed_pairing" verify-installation-revoked --input "$installed_installation" --device "$revoke_device"
+fi
+# An installation without grants waits without opening listeners.
 authorized=false
-[ -d "$installed_installation" ] && authorized=true
+if [ -d "$installed_installation" ]; then
+    installation_status=$("$installed_pairing" installation-status --input "$installed_installation")
+    [ "$installation_status" != ready ] || authorized=true
+fi
 plutil -lint "$launch_agent" >/dev/null
 expected_command="$installed_daemon --installation $installed_installation$lan_arguments --bluetooth $bluetooth"
 [ "$(plutil -extract StandardOutPath raw "$launch_agent")" = "$daemon_stdout" ] || exit 1
@@ -481,6 +483,18 @@ done
     echo "the installed launch agent did not run the requested daemon on its loopback listener" >&2
     exit 1
 }
+if [ -n "$revoke_device" ]; then
+    if [ "$authorized" = true ]; then
+        inventory=$("$installed_cli" devices)
+        if printf '%s\n' "$inventory" | grep -Fiq -- "$revoke_device"; then
+            echo "the running service still lists the retired device" >&2
+            exit 1
+        fi
+    elif "$lsof_command" -nP -a -p "$daemon_pid" -iTCP -sTCP:LISTEN >/dev/null 2>&1; then
+        echo "an installation without device grants still has a controller listener" >&2
+        exit 1
+    fi
+fi
 [ "$authorized" = true ] || lan_interfaces=
 for name in $lan_interfaces; do
     if [ "$name" = auto ]; then
@@ -550,10 +564,6 @@ if [ "$mode" = Apply ]; then
         [ "$rollback" = "$HOME/Applications/.Keyferry.app.previous" ] || exit 90
         rm -rf -- "$rollback"
         mv -- "$transaction_rollback" "$rollback"
-    fi
-    if [ -n "$credential_backup" ]; then
-        case "$credential_backup" in "$state_root"/.installation.previous.*) rm -rf -- "$credential_backup" ;; *) exit 90 ;; esac
-        credential_backup=
     fi
     apply_succeeded=true
 fi

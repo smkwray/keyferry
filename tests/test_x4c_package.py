@@ -6,6 +6,9 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -18,9 +21,10 @@ from scripts.check_x4c_partitions import FLASH_SIZE, REFERENCE, SECTOR_SIZE, TAB
 from scripts.x4c_package import assemble, read_package, sha256
 from scripts.x4c_plan import (
     BOARD_ID, CARVED_END, CARVED_START, CLEAR_FUSES, PARTS, PRIVATE_PARTS, STOCK_TABLE, TABLE_OFFSET,
-    Write, check_provisioning_metadata, install_plan, load_provisioning, parse_metadata,
+    Write, check_provisioning_metadata, create_private_directory, install_plan, load_provisioning, parse_metadata,
     prepare_provisioning, preserved_hashes, private_path, protect_reader, read_first_session,
-    recovery_anchor, restore_plans, validate_stock, verify_backup,
+    recovery_anchor, restore_plans, storage_grant_digest, validate_stock, verify_backup,
+    windows_user_sid, write_private_file,
 )
 
 HEADER = {"chip_id": 9, "flash_mode": 2, "flash_speed_code": 15, "flash_size_code": 4,
@@ -144,6 +148,71 @@ SELECTOR = os.environ.get("KEYFERRY_X4C_SELECTOR")
 
 
 class PackageTest(unittest.TestCase):
+    def test_private_plan_final_copy_is_owner_only(self):
+        with tempfile.TemporaryDirectory(prefix="x4c-plan-") as name:
+            parent = Path(name)
+            if os.name == "nt":
+                subprocess.run(["icacls.exe", name, "/grant", "*S-1-5-32-545:(OI)(CI)RX"],
+                               capture_output=True, check=True)
+            else:
+                parent.chmod(0o755)
+            plan = parent / "plan"
+            create_private_directory(plan)
+            output = plan / "kf_nvs.bin"
+            write_private_file(output, b"synthetic anchor")
+            self.assertEqual(output.read_bytes(), b"synthetic anchor")
+            with self.assertRaises(FileExistsError):
+                write_private_file(output, b"must not overwrite")
+            if os.name == "nt":
+                acl_script = parent / "inspect-acl.ps1"
+                acl_script.write_text(
+                    "param([string]$Target)\n$acl = Get-Acl -LiteralPath $Target\n"
+                    "$acl.AreAccessRulesProtected\n"
+                    "$acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | "
+                    "ForEach-Object { $_.IdentityReference.Value }\n", encoding="utf-8",
+                )
+                for path in (plan, output):
+                    actual = subprocess.check_output(
+                        ["pwsh", "-NoProfile", "-NonInteractive", "-File", acl_script, path], text=True,
+                    ).splitlines()
+                    self.assertTrue(actual == ["True", windows_user_sid()],
+                                    "private ACL must be protected and contain only its owner")
+            else:
+                self.assertEqual(stat.S_IMODE(plan.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+
+    @unittest.skipUnless(os.environ.get("KEYFERRY_X4_IDF_PYTHON"), "requires pinned NVS generator")
+    def test_named_nvs_lookup_matches_firmware(self):
+        root = Path(__file__).resolve().parents[1]
+        source = root / "firmware/esp32s3/components/kf_config_store/src/idf_recovery_anchor_storage.cpp"
+        adapter = source.read_text(encoding="utf-8")
+        namespace, key = (re.search(rf'{symbol}\[\] = "([^"]+)"', adapter)[1]
+                          for symbol in ("kNamespace", "kAnchorKey"))
+        with tempfile.TemporaryDirectory(prefix="x4c-nvs-") as name:
+            tmp = Path(name)
+            anchor = b"KFR2\0\x01\0\xb4\x02" + bytes(171)
+            (tmp / "anchor.bin").write_bytes(anchor)
+            for ns, blob in ((namespace, key), (namespace, "wrong"), ("wrong", key)):
+                with self.subTest(namespace=ns, key=blob):
+                    (tmp / "input.csv").write_text(
+                        f"key,type,encoding,value\n{ns},namespace,,\n{blob},file,binary,anchor.bin\n",
+                        encoding="utf-8",
+                    )
+                    image = tmp / "nvs.bin"
+                    subprocess.run(
+                        [os.environ["KEYFERRY_X4_IDF_PYTHON"], "-I", "-B", "-m", "esp_idf_nvs_partition_gen",
+                         "generate", "input.csv", image.name, hex(PARTS["kf_nvs"][1]), "--outdir", name],
+                        cwd=tmp, capture_output=True, check=True,
+                    )
+                    raw = image.read_bytes()
+                    image.unlink()
+                    self.assertIn(anchor, raw)
+                    if (ns, blob) == (namespace, key):
+                        self.assertEqual(recovery_anchor(raw), anchor)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "readable Keyferry recovery anchor"):
+                            recovery_anchor(raw)
+
     def test_round_trip_manifest_and_hash_mismatch(self):
         with tempfile.TemporaryDirectory() as scratch_name:
             scratch = Path(scratch_name)
@@ -239,15 +308,15 @@ class PackageTest(unittest.TestCase):
             self.assertTrue(stock == old)
             metadata = json.loads((pending / "provisioning.json").read_bytes())
             self.assertEqual(metadata["efuse_operations"], [])
-            images = load_provisioning(pending, receipt_sha256, root)
+            images = load_provisioning(pending, receipt_sha256, root, pairing=pairing)
             receipt_path.write_text(json.dumps(receipt | {"utc": "synthetic-different-session"}))
             with self.assertRaisesRegex(ValueError, "does not match"):
-                load_provisioning(pending, read_first_session(receipt_path)[-1], root)
+                load_provisioning(pending, read_first_session(receipt_path)[-1], root, pairing=pairing)
             slot = pending / "kf_cfg_a.bin"
             original = slot.read_bytes()
             slot.write_bytes(original[:-1] + b'x')
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
-                load_provisioning(pending, receipt_sha256, root)
+                load_provisioning(pending, receipt_sha256, root, pairing=pairing)
             slot.write_bytes(original)
 
             operations = install_plan(BLOBS, images)
@@ -268,12 +337,18 @@ class PackageTest(unittest.TestCase):
             self.assertTrue(apply(installed, (full,)) == stock)
 
             anchor = private / "anchor.bin"
-            anchor.write_bytes(recovery_anchor(images["kf_nvs"]))
+            write_private_file(anchor, recovery_anchor(images["kf_nvs"]))
             subprocess.run([os.environ["KEYFERRY_X4C_RUNTIME_TEST"], slot, anchor], check=True)
 
             existing = pending / "prepare/installation"
             revoked = private / "revoked"
             x4 = metadata["device_id"]
+            with self.subTest(regression="same_device_wrong_recovery_secret"):
+                wrong_anchor = bytearray(recovery_anchor(images["kf_nvs"]))
+                wrong_anchor[96] ^= 1
+                wrong_anchor[-4:] = crc32(wrong_anchor[:-4]).to_bytes(4, "big")
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    storage_grant_digest(pairing, existing, bytes(wrong_anchor))
             command = [pairing, "revoke-device-from-installation", "--device", x4,
                        "--installation", existing, "--output", revoked]
             subprocess.run(command, capture_output=True, check=True)
@@ -281,7 +356,7 @@ class PackageTest(unittest.TestCase):
             after = json.loads((revoked / "installation-v3.json").read_bytes())
             self.assertEqual(len(before["devices"]), 2)
             device = next(item for item in before["devices"] if item["device_id_hex"] != x4.replace("-", ""))
-            self.assertEqual(after, before | {"devices": [device]})
+            self.assertEqual(after, before | {"devices": [device], "retired_device_ids": [x4.replace("-", "")]})
             remaining = Path("devices") / device["device_id_hex"]
             for file in (existing / remaining).iterdir():
                 self.assertTrue(file.read_bytes() == (revoked / remaining / file.name).read_bytes())
@@ -293,12 +368,32 @@ class PackageTest(unittest.TestCase):
                  "--candidate", revoked, "--device", "00000000-0000-0000-0000-000000000001"],
             ):
                 self.assertNotEqual(subprocess.run(invalid, capture_output=True).returncode, 0)
+            original = existing.with_name("installation-original")
+            existing.rename(original)
+            try:
+                with self.subTest(regression="missing_controller_grant"):
+                    with self.assertRaisesRegex(ValueError, "grant is missing"):
+                        load_provisioning(pending, receipt_sha256, root, pairing=pairing)
+                with self.subTest(regression="mismatched_controller_grant"):
+                    shutil.copytree(revoked, existing)
+                    with self.assertRaisesRegex(ValueError, "does not match"):
+                        load_provisioning(pending, receipt_sha256, root, pairing=pairing)
+                    shutil.rmtree(existing)
+            finally:
+                original.rename(existing)
+
+            restarted_holder = private / "restarted-holder"
+            shutil.copytree(existing, restarted_holder)
+            subprocess.run(
+                [pairing, "apply-installation-update", "--existing", restarted_holder, "--device", x4],
+                capture_output=True, check=True,
+            )
             subprocess.run(
                 ["cargo", "test", "--locked", "--offline", "--target-dir", os.environ["KEYFERRY_X4C_CARGO_TARGET"],
-                 "-p", "keyferryd", "--lib", "tls::tests::revoked_x4_grant_cannot_authenticate_and_other_stick_still_works",
+                 "-p", "keyferryd", "--lib", "tls::tests::retired_x4_is_refused_by_restarted_tls_and_tailnet_holder",
                  "--", "--ignored", "--exact"],
                 env=os.environ | {"KEYFERRY_X4C_BEFORE": str(existing),
-                                  "KEYFERRY_X4C_AFTER": str(revoked), "KEYFERRY_X4C_DEVICE": x4},
+                                  "KEYFERRY_X4C_AFTER": str(restarted_holder), "KEYFERRY_X4C_DEVICE": x4},
                 check=True,
             )
 

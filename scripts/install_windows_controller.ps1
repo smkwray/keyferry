@@ -35,10 +35,6 @@ $shortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Ke
 $currentAccount = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 # A program-only refresh preserves the installed transport selection unless explicitly changed.
-if ($RevokeDevice -and ([string]::IsNullOrWhiteSpace($InstallationDirectory) -or
-        -not (Test-Path -LiteralPath $installedInstallation -PathType Container))) {
-    throw 'Device revocation requires both an installed and a candidate credential generation.'
-}
 if ([string]::IsNullOrWhiteSpace($InstallationDirectory) -or $RevokeDevice) {
     $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($null -ne $existingTask) {
@@ -310,32 +306,11 @@ function Install-FileWithRollback {
     }
 }
 
-function Install-DirectoryWithRollback {
-    param([string]$Staged, [string]$Destination)
-
-    $previous = "$Destination.previous"
-    if (Test-Path -LiteralPath $previous) {
-        if (Test-Path -LiteralPath $Destination) {
-            Remove-Item -LiteralPath $previous -Recurse -Force
-        } else {
-            Move-Item -LiteralPath $previous -Destination $Destination
-        }
-    }
-    if (Test-Path -LiteralPath $Destination) {
-        Move-Item -LiteralPath $Destination -Destination $previous
-    }
-    try {
-        Move-Item -LiteralPath $Staged -Destination $Destination
-    } catch {
-        if ((-not (Test-Path -LiteralPath $Destination)) -and
-            (Test-Path -LiteralPath $previous)) {
-            Move-Item -LiteralPath $previous -Destination $Destination
-        }
-        throw
-    }
-    if (Test-Path -LiteralPath $previous) {
-        Remove-Item -LiteralPath $previous -Recurse -Force
-    }
+function Get-InstallationGeneration {
+    param([string]$Root)
+    $generation = & $sourcePairing installation-generation --input $Root
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the selected credential generation.' }
+    return $generation
 }
 
 $sourceController = Get-RequiredFile $ControllerExecutable 'Controller executable'
@@ -351,16 +326,20 @@ $sourceInstallationHash = if (Test-Path -LiteralPath $installedInstallation -Pat
 }
 if (-not $programOnly) {
     $sourceInstallation = (Resolve-Path -LiteralPath $InstallationDirectory -ErrorAction Stop).Path.TrimEnd('\')
-    $sourceInstallationHash = Get-TreeHash $sourceInstallation
-    & $sourcePairing validate-installation --input $sourceInstallation | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Installation credential validation failed.'
+    if ($Mode -ne 'Apply') {
+        $sourceInstallationHash = Get-TreeHash (Get-InstallationGeneration $sourceInstallation)
+        & $sourcePairing validate-installation --input $sourceInstallation | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Installation credential validation failed.' }
     }
-    if ($RevokeDevice -and $Mode -eq 'Plan') {
+}
+if ($RevokeDevice -and $Mode -eq 'Plan') {
+    if ($programOnly) {
+        & $sourcePairing plan-installation-revocation --input $installedInstallation --device $RevokeDevice | Out-Null
+    } else {
         & $sourcePairing validate-installation-revocation --existing $installedInstallation `
             --candidate $sourceInstallation --device $RevokeDevice | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Device revocation validation failed.' }
     }
+    if ($LASTEXITCODE -ne 0) { throw 'Device revocation validation failed.' }
 }
 
 $controllerHash = (Get-FileHash -LiteralPath $sourceController -Algorithm SHA256).Hash
@@ -410,7 +389,8 @@ $hadController = $false
 $hadDaemon = $false
 $hadPairing = $false
 $hadCli = $false
-$hadInstallation = $false
+$generationBefore = $null
+$credentialCommitAttempted = $false
 $hadShortcut = $false
 $installMutex = $null
 $ownsInstallMutex = $false
@@ -424,17 +404,10 @@ if ($Mode -eq 'Apply') {
     }
     if (-not $ownsInstallMutex) { throw 'Another Keyferry installation is already in progress.' }
 
-    if ($RevokeDevice) {
-        & $sourcePairing validate-installation-revocation --existing $installedInstallation `
-            --candidate $sourceInstallation --device $RevokeDevice | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Device revocation validation failed.' }
-    } elseif (-not $programOnly -and (Test-Path -LiteralPath $installedInstallation) -and
-        (Get-TreeHash $installedInstallation) -cne $sourceInstallationHash) {
-        & $sourcePairing validate-installation-upgrade `
-            --existing $installedInstallation --candidate $sourceInstallation | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw 'Installation credential expansion validation failed.'
-        }
+    if (Test-Path -LiteralPath $installedInstallation) {
+        $generationBefore = Get-InstallationGeneration $installedInstallation
+    } elseif (Test-Path -LiteralPath "$installedInstallation.previous") {
+        throw 'A previous installer left an incomplete credential update. Keep this controller offline and recover its credentials before retrying.'
     }
 
     $desktopTaskBefore = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
@@ -446,7 +419,6 @@ if ($Mode -eq 'Apply') {
     $hadDaemon = Test-Path -LiteralPath $installedDaemon -PathType Leaf
     $hadPairing = Test-Path -LiteralPath $installedPairing -PathType Leaf
     $hadCli = Test-Path -LiteralPath $installedCli -PathType Leaf
-    $hadInstallation = Test-Path -LiteralPath $installedInstallation -PathType Container
     $hadShortcut = Test-Path -LiteralPath $shortcutPath -PathType Leaf
     $rollbackRoot = Join-Path ([IO.Path]::GetTempPath()) `
         ('.keyferry-desktop-rollback-' + [Guid]::NewGuid().ToString('N'))
@@ -455,7 +427,6 @@ if ($Mode -eq 'Apply') {
     if ($hadDaemon) { Copy-Item -LiteralPath $installedDaemon -Destination (Join-Path $rollbackRoot 'keyferryd.exe') }
     if ($hadPairing) { Copy-Item -LiteralPath $installedPairing -Destination (Join-Path $rollbackRoot 'keyferry-pairing.exe') }
     if ($hadCli) { Copy-Item -LiteralPath $installedCli -Destination (Join-Path $rollbackRoot 'keyctl.exe') }
-    if ($hadInstallation) { Copy-Item -LiteralPath $installedInstallation -Destination (Join-Path $rollbackRoot 'installation') -Recurse }
     if ($hadShortcut) { Copy-Item -LiteralPath $shortcutPath -Destination (Join-Path $rollbackRoot 'Keyferry.lnk') }
     $applyStarted = $true
 
@@ -465,6 +436,9 @@ if ($Mode -eq 'Apply') {
     }
 
     if ($null -ne $desktopTaskBefore) {
+        # Prevent the desktop app or CLI from starting a reader of the old grants
+        # while the service is being replaced.
+        Disable-ScheduledTask -TaskName $taskName | Out-Null
         Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     }
     Stop-InstalledProcess -Name 'keyferry' -ExactPath $installedController
@@ -481,25 +455,15 @@ if ($Mode -eq 'Apply') {
         $stagedDaemon = Join-Path $stageRoot 'keyferryd.exe'
         $stagedPairing = Join-Path $stageRoot 'keyferry-pairing.exe'
         $stagedCli = Join-Path $stageRoot 'keyctl.exe'
-        $stagedInstallation = Join-Path $stageRoot 'installation'
         Copy-Item -LiteralPath $sourceController -Destination $stagedController
         Copy-Item -LiteralPath $sourceDaemon -Destination $stagedDaemon
         Copy-Item -LiteralPath $sourcePairing -Destination $stagedPairing
         Copy-Item -LiteralPath $sourceCli -Destination $stagedCli
-        if (-not $programOnly) {
-            Copy-Item -LiteralPath $sourceInstallation -Destination $stagedInstallation -Recurse
-        }
         if ((Get-FileHash -LiteralPath $stagedController -Algorithm SHA256).Hash -cne $controllerHash -or
             (Get-FileHash -LiteralPath $stagedDaemon -Algorithm SHA256).Hash -cne $daemonHash -or
             (Get-FileHash -LiteralPath $stagedPairing -Algorithm SHA256).Hash -cne $pairingHash -or
             (Get-FileHash -LiteralPath $stagedCli -Algorithm SHA256).Hash -cne $cliHash) {
             throw 'Staged desktop files do not match their source hashes.'
-        }
-        if (-not $programOnly) {
-            if ((Get-TreeHash $stagedInstallation) -cne $sourceInstallationHash) {
-                throw 'Staged installation credentials do not match their source hash.'
-            }
-            Install-DirectoryWithRollback $stagedInstallation $installedInstallation
         }
         Install-FileWithRollback $stagedController $installedController
         Install-FileWithRollback $stagedDaemon $installedDaemon
@@ -516,6 +480,15 @@ if ($Mode -eq 'Apply') {
 
     Protect-OwnerOnly $programRoot
     Protect-OwnerOnly $stateRoot
+
+    if (-not $programOnly -or $RevokeDevice) {
+        $credentialArgs = @('apply-installation-update', '--existing', $installedInstallation)
+        if (-not $programOnly) { $credentialArgs += @('--candidate', $sourceInstallation) }
+        if ($RevokeDevice) { $credentialArgs += @('--device', $RevokeDevice) }
+        $credentialCommitAttempted = $true
+        & $installedPairing @credentialArgs | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'The credential update could not be applied.' }
+    }
 
     # The GUI-subsystem daemon runs directly, without a console or shell wrapper.
     # Interactive logon retains Bluetooth access; IgnoreNew prevents duplicate task runs.
@@ -536,6 +509,8 @@ if ($Mode -eq 'Apply') {
     $shortcut.WorkingDirectory = $programRoot
     $shortcut.IconLocation = "$installedController,0"
     $shortcut.Save()
+
+
 }
 
 $task = Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
@@ -565,7 +540,8 @@ if ((Get-FileHash -LiteralPath $installedController -Algorithm SHA256).Hash -cne
     (Get-FileHash -LiteralPath $installedCli -Algorithm SHA256).Hash -cne $cliHash) {
     throw 'Installed desktop binaries do not match the requested release.'
 }
-if (-not $programOnly -and (Get-TreeHash $installedInstallation) -cne $sourceInstallationHash) {
+if ($Mode -eq 'Verify' -and -not $programOnly -and
+    (Get-TreeHash (Get-InstallationGeneration $installedInstallation)) -cne $sourceInstallationHash) {
     throw 'Installed identity does not match the requested installation credentials.'
 }
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
@@ -574,7 +550,16 @@ if ($shortcut.TargetPath -cne $installedController -or $shortcut.WorkingDirector
 }
 # Apply starts the controller immediately; Verify also starts a stopped service and leaves it running.
 # Before authorization the daemon waits without listeners, identified by its exact command.
-$authorized = Test-Path -LiteralPath $installedInstallation -PathType Container
+if ($RevokeDevice) {
+    & $installedPairing verify-installation-revoked --input $installedInstallation --device $RevokeDevice
+    if ($LASTEXITCODE -ne 0) { throw 'The installed device grant has not been retired.' }
+}
+$authorized = $false
+if (Test-Path -LiteralPath $installedInstallation) {
+    $installationStatus = & $installedPairing installation-status --input $installedInstallation
+    if ($LASTEXITCODE -ne 0) { throw 'Could not verify the installed credentials.' }
+    $authorized = $installationStatus -ceq 'ready'
+}
 if ($task.State -ne 'Running') {
     Start-ScheduledTask -TaskName $taskName
 }
@@ -595,6 +580,16 @@ if ($null -eq $daemonProcessId) {
         throw 'The installed daemon did not open its loopback control listener.'
     }
     throw 'The scheduled task did not run the installed daemon with its expected arguments.'
+}
+if ($RevokeDevice) {
+    if ($authorized) {
+        $inventory = & $installedCli devices
+        if ($LASTEXITCODE -ne 0 -or ($inventory -join "`n").Contains($RevokeDevice.ToLowerInvariant())) {
+            throw 'The running service did not verify removal of this device.'
+        }
+    } elseif (Get-NetTCPConnection -State Listen -OwningProcess $daemonProcessId -ErrorAction SilentlyContinue) {
+        throw 'An installation without device grants still has a controller listener.'
+    }
 }
 if ($authorized) {
     if ($selectedLanInterfaces.Contains('auto')) {
@@ -675,7 +670,14 @@ $applySucceeded = $Mode -eq 'Apply'
 Write-Output "Verification OK: Keyferry is installed for $currentAccount as a controller and nearby gateway; its hidden service is running independently of the desktop app and starts at user login."
 } finally {
     try {
-        if ($applyStarted -and -not $applySucceeded) {
+        $allowProgramRollback = $true
+        if ($credentialCommitAttempted -and (Test-Path -LiteralPath $installedInstallation)) {
+            # Once a new generation could be active, keep the installed programs that understand it.
+            $allowProgramRollback = $false
+            try { $allowProgramRollback = (Get-InstallationGeneration $installedInstallation) -ceq $generationBefore }
+            catch { Write-Warning 'Could not determine which credentials were activated. Leaving the new programs in place.' }
+        }
+        if ($applyStarted -and -not $applySucceeded -and $allowProgramRollback) {
             Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
             if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
                 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -687,18 +689,6 @@ Write-Output "Verification OK: Keyferry is installed for $currentAccount as a co
             Restore-InstalledFile (Join-Path $rollbackRoot 'keyferry-pairing.exe') $installedPairing $hadPairing
             Restore-InstalledFile (Join-Path $rollbackRoot 'keyctl.exe') $installedCli $hadCli
             Restore-InstalledFile (Join-Path $rollbackRoot 'Keyferry.lnk') $shortcutPath $hadShortcut
-            if (Test-Path -LiteralPath $installedInstallation) {
-                $resolvedInstallation = (Resolve-Path -LiteralPath $installedInstallation).Path
-                if ($resolvedInstallation -ine $installedInstallation -or
-                    (Split-Path -Parent $resolvedInstallation) -ine $stateRoot) {
-                    throw 'Refusing to remove an unexpected installation-identity directory.'
-                }
-                Remove-Item -LiteralPath $resolvedInstallation -Recurse -Force
-            }
-            if ($hadInstallation) {
-                Copy-Item -LiteralPath (Join-Path $rollbackRoot 'installation') `
-                    -Destination $installedInstallation -Recurse
-            }
             if ($null -ne $desktopTaskBefore) {
                 Register-ScheduledTask -TaskName $taskName -Xml $desktopTaskXml -Force | Out-Null
                 if ($desktopTaskWasRunning) {
