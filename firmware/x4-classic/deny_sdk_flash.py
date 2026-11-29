@@ -7,16 +7,12 @@ import sys
 
 
 REFUSAL = "X4 Classic SDK flash targets are disabled. Use a verified X4 Classic install/restore package."
+DEVICE_TARGET = re.compile(r"(^|[-_])(flash|erase|dfu|otadata)([-_]|$)|^(monitor|merge[-_]bin)$")
 
 
 def actions(off_device):
     def reject_device_access(_ctx, args, tasks):
-        if off_device(args) and any(
-            name == "flash" or name.endswith("-flash") or name in {
-                "erase_flash", "erase-otadata", "read-otadata", "monitor",
-            }
-            for name in (task.name for task in tasks)
-        ):
+        if off_device(args) and any(DEVICE_TARGET.search(task.name) for task in tasks):
             from idf_py_actions.errors import FatalError
             raise FatalError(REFUSAL)
 

@@ -1,18 +1,68 @@
 """Check X4 Classic SDK write denial and linked RTC compatibility offline."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+GUARD = ROOT / "firmware/x4-classic/deny_sdk_flash.py"
+DEVICE_TARGET = runpy.run_path(str(GUARD))["DEVICE_TARGET"]
+REFUSAL = "X4 Classic SDK flash targets are disabled"
 
 
 def require(condition, message):
     if not condition:
         raise SystemExit(message)
+
+
+def idf_source_state(idf):
+    def git(*args):
+        return subprocess.check_output(["git", "--no-optional-locks", "-C", idf, *args])
+
+    commit = git("rev-parse", "HEAD").decode("ascii").strip()
+    status = git("status", "--porcelain=v1", "-z", "--untracked-files=all",
+                 "--no-renames", "--ignore-submodules=none")
+    digest = hashlib.sha256(status)
+    for entry in status.split(b"\0")[:-1]:
+        path = idf / os.fsdecode(entry[3:].rstrip(b"/"))
+        if path.is_symlink():
+            digest.update(hashlib.sha256(os.fsencode(os.readlink(path))).digest())
+        elif path.is_dir():
+            raise ValueError("ESP-IDF has a changed submodule or nested checkout")
+        elif path.is_file():
+            with path.open("rb") as source:
+                digest.update(hashlib.file_digest(source, "sha256").digest())
+    return {"idf_commit": commit, "idf_dirty_sha256": digest.hexdigest() if status else None}
+
+
+def ninja_guard(build):
+    cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
+    ninja = re.search(r"^CMAKE_MAKE_PROGRAM:[^=]+=(.+)$", cache, re.MULTILINE)[1]
+    graph = (build / "build.ninja").read_text(encoding="utf-8")
+    require(not re.search(r"(?mi)^\s*COMMAND\s*=.*(?:run_serial_tool\.cmake|run_dfu_util\.cmake|"
+                          r"otatool\.py|dfu-util|\b(?:write|erase)[_-]flash\b)", graph),
+            "SDK graph contains a device recipe")
+    targets = subprocess.check_output([ninja, "-t", "targets", "all"], cwd=build, text=True)
+    entries = dict(line.split(": ", 1) for line in targets.splitlines())
+    names = sorted(name for name in re.findall(r"^# Utility command for ([\w-]+)$", graph, re.MULTILINE)
+                   if DEVICE_TARGET.search(name))
+    recipes = {Path(path).name: path for path, rule in entries.items()
+               if rule == "CUSTOM_COMMAND" and not Path(path).is_absolute()}
+    for name in names:
+        require(name in recipes, f"SDK direct target {name} has no command")
+        command = subprocess.check_output([ninja, "-t", "commands", "-s", recipes[name]],
+                                          cwd=build, text=True).strip()
+        require(re.search(r' -P [^\n]*[/\\]deny_sdk_flash\.cmake"*$', command) is not None,
+                f"SDK direct target {name} has no refusal recipe")
+    return names
 
 
 def sdk_guard(build, python):
@@ -32,36 +82,37 @@ def sdk_guard(build, python):
         if path.is_file() and path.suffix != ".json":
             require(not re.search(r"(?mi)^\s*0x[0-9a-f]+\s+\S", path.read_text(encoding="utf-8")),
                     f"SDK write destinations remain in {path.name}")
-    for ninja_file in (build / "build.ninja", build / "bootloader/build.ninja"):
-        if not ninja_file.exists():
-            continue
-        rules = [line for line in ninja_file.read_text(encoding="utf-8").splitlines()
-                 if "SERIAL_TOOL_ARGS=" in line and re.search(r"(?:write|erase)[_-]flash", line)]
-        require(rules and all("deny_sdk_flash.py" in rule for rule in rules),
-                "SDK device write recipe can bypass the guard")
-    for target in ("flash", "app-flash", "bootloader-flash", "partition-table-flash", "erase-flash"):
+    direct_targets = ninja_guard(build)
+    require({"flash", "app-flash"} <= set(direct_targets), "SDK graph is missing expected flash targets")
+    # The app package builds no SDK bootloader. Check the guard injection into
+    # the external project even when the app's bootloader was never configured.
+    graph = (build / "build.ninja").read_text(encoding="utf-8")
+    require(re.search(r"CMAKE_PROJECT_INCLUDE_BEFORE=[^\r\n]*[/\\]deny_sdk_flash\.cmake", graph),
+            "SDK bootloader configure recipe does not inherit the guard")
+    bootloader = build / "bootloader"
+    bootloader_targets = ninja_guard(bootloader) if (bootloader / "build.ninja").is_file() else []
+    cli_targets = sorted(set(direct_targets) | {"erase-flash"})
+    for target in cli_targets:
         # Exercise the real idf.py callbacks without allowing any action or
         # port discovery if the expected refusal ever regresses.
         result = subprocess.run([python, idf / "tools/idf.py", "-C", project["project_path"],
                                  "-B", build, "--dry-run", target],
                                 capture_output=True, text=True, env=environment)
-        require(result.returncode != 0 and "X4 Classic SDK flash targets are disabled" in
-                result.stdout + result.stderr,
+        require(result.returncode != 0 and REFUSAL in result.stdout + result.stderr,
                 f"idf.py {target} did not refuse as expected:\n{result.stdout}{result.stderr}")
-    print(f"{project['project_name']}: 5 SDK target refusals and empty manifests verified")
+    print(f"{project['project_name']}: {len(direct_targets) + len(bootloader_targets)} direct SDK targets, "
+          f"{len(cli_targets)} CLI refusals and empty manifests verified")
     return idf
 
 
 def wrapper_guard():
-    wrapper = Path(__file__).resolve().parents[1] / "firmware/x4-classic/deny_sdk_flash.py"
     with tempfile.TemporaryDirectory(prefix="x4c-sdk-guard-") as directory:
         offline = Path(directory) / "offline.py"
         offline.write_text("raise SystemExit(23)\n", encoding="utf-8")
         for verb in ("write-flash", "write_flash", "erase-flash", "erase_flash"):
-            result = subprocess.run([sys.executable, wrapper, offline, "--chip", "esp32s3", verb],
+            result = subprocess.run([sys.executable, GUARD, offline, "--chip", "esp32s3", verb],
                                     capture_output=True, text=True)
-            require(result.returncode == 1 and "X4 Classic SDK flash targets are disabled" in
-                    result.stderr, f"SDK wrapper allowed {verb}")
+            require(result.returncode == 1 and REFUSAL in result.stderr, f"SDK wrapper allowed {verb}")
     print("4 SDK write/erase command spellings refused")
 
 
@@ -141,21 +192,31 @@ def check_rtc_switch(compiler, reader_idf, app_idf, addresses):
         subprocess.run([output], cwd=tmp, check=True)
 
 
+def verify_builds(app, loader, reader, app_python, loader_python, nm, compiler):
+    app_idf = sdk_guard(app, app_python)
+    loader_idf = sdk_guard(loader, loader_python)
+    wrapper_guard()
+    addresses = check_rtc(nm, app / "keyferry_hil_endpoint.elf",
+                          loader / "bootloader/bootloader.elf", reader)
+    check_rtc_switch(compiler, loader_idf, app_idf, addresses)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--idf-source", type=Path)
     for name in ("app-build", "loader-build", "reader-elf", "app-python", "loader-python"):
-        parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--nm", required=True)
-    parser.add_argument("--cc", required=True)
+        parser.add_argument(f"--{name}", type=Path)
+    parser.add_argument("--nm")
+    parser.add_argument("--cc")
     args = parser.parse_args()
-    app = args.app_build.resolve()
-    loader = args.loader_build.resolve()
-    app_idf = sdk_guard(app, args.app_python.resolve())
-    loader_idf = sdk_guard(loader, args.loader_python.resolve())
-    wrapper_guard()
-    addresses = check_rtc(args.nm, app / "keyferry_hil_endpoint.elf",
-                          loader / "bootloader/bootloader.elf", args.reader_elf)
-    check_rtc_switch(args.cc, loader_idf, app_idf, addresses)
+    if args.idf_source is not None:
+        print(json.dumps(idf_source_state(args.idf_source)))
+    elif all((args.app_build, args.loader_build, args.reader_elf, args.app_python,
+              args.loader_python, args.nm, args.cc)):
+        verify_builds(args.app_build.resolve(), args.loader_build.resolve(), args.reader_elf.resolve(),
+                      args.app_python.resolve(), args.loader_python.resolve(), args.nm, args.cc)
+    else:
+        parser.error("supply --idf-source or both build directories, ELFs and tools")
 
 
 if __name__ == "__main__":
