@@ -2462,6 +2462,7 @@ mod tests {
             second_secret,
             [0x74; 16],
             [0x75; 12],
+            None,
         )
         .expect("expanded owner kit");
         let kit_path = root.0.join("owner-kit-multi.json");

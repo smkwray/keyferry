@@ -1,4 +1,9 @@
 import importlib.util
+import plistlib
+import shlex
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -12,6 +17,84 @@ SPEC.loader.exec_module(MODULE)
 
 
 class ControllerReleaseTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32" and shutil.which("pwsh"), "requires PowerShell 7 on Windows")
+    def test_windows_retirement_rollback_and_drive_root_argument(self):
+        installer = SCRIPT.with_name("install_windows_controller.ps1")
+        source = installer.read_text(encoding="utf-8")
+        self.assertLess(source.index("$newServiceMayHaveRun = $true"),
+                        source.index("Register-ScheduledTask -TaskName $taskName -Action"))
+        self.assertIn("Test-ProgramRollbackAllowed $newServiceMayHaveRun $installedInstallation", source)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "check.ps1"
+            fixture.write_text(r"""
+param([string]$Installer, [string]$Scratch)
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+foreach ($name in 'Test-ProgramRollbackAllowed', 'Format-RetirementDirectoryArgument') {
+    $function = $ast.Find({ param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true)
+    if ($null -eq $function) { throw "Expected installer function $name" }
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$installation = Join-Path $Scratch 'installation'
+New-Item -ItemType Directory -Path $installation | Out-Null
+if (-not (Test-ProgramRollbackAllowed $false $installation)) { throw 'Safe rollback refused' }
+if (Test-ProgramRollbackAllowed $true $installation) { throw 'Program-only rollback can restart the old daemon' }
+$floor = Join-Path $installation '.retirement-floor'
+New-Item -ItemType Directory -Path $floor | Out-Null
+if (Test-ProgramRollbackAllowed $false $installation) { throw 'Existing retirement floor ignored' }
+$drive = 'D:\'
+$argument = Format-RetirementDirectoryArgument $drive
+if ($argument -cne 'D:\.' -or -not [IO.Path]::IsPathFullyQualified($argument) -or
+    [IO.Path]::GetFullPath($argument) -cne $drive) { throw 'Drive root was changed or made relative' }
+if ((Format-RetirementDirectoryArgument 'D:\shared folder\') -cne 'D:\shared folder') {
+    throw 'Directory ending separator was not normalized'
+}
+""", encoding="utf-8")
+            subprocess.run(["pwsh", "-NoProfile", "-File", str(fixture), str(installer), str(root)],
+                           check=True, timeout=30)
+
+    def test_revoke_verify_waits_for_local_status_even_without_grants(self):
+        windows = SCRIPT.with_name("install_windows_controller.ps1").read_text(encoding="utf-8")
+        macos = SCRIPT.with_name("install_unix_controller.sh").read_text(encoding="utf-8")
+        self.assertIn("$daemonProcessId = if ($hasInstallation)", windows)
+        self.assertIn("& $installedCli verify-retirement $RevokeDevice", windows)
+        self.assertIn('[ "$has_installation" = false ] ||', macos)
+        self.assertIn('"$installed_cli" verify-retirement "$revoke_device"', macos)
+
+    def macos_retirement_plist_commands(self):
+        source = SCRIPT.with_name("install_unix_controller.sh").read_text(encoding="utf-8")
+        commands = [shlex.split(line) for line in source.splitlines()
+                    if "plutil " in line and "-string" in line
+                    and ("-string --retirement-directory" in line or '-string "$retirement_directory"' in line)]
+        self.assertEqual(len(commands), 2)
+        return commands
+
+    def test_macos_plutil_uses_an_indexed_insert_for_retirement(self):
+        for command in self.macos_retirement_plist_commands():
+            self.assertEqual(command[:4], ["plutil", "-insert", "ProgramArguments.$argument_index", "-string"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS plutil")
+    def test_macos_plutil_adds_exact_retirement_arguments(self):
+        commands = self.macos_retirement_plist_commands()
+        with tempfile.TemporaryDirectory() as directory:
+            plist = Path(directory) / "fixture.plist"
+            inbox = str(Path(directory) / "retirement inbox & records")
+            args = ["/example/keyferryd", "--installation", "/example/installation"]
+            plist.write_bytes(plistlib.dumps({"ProgramArguments": args}))
+            for index, command in enumerate(commands, len(args)):
+                command = [token.replace("$argument_index", str(index)).replace(
+                    "$retirement_directory", inbox).replace("$plist_stage", str(plist))
+                           for token in command]
+                subprocess.run(command, check=True, timeout=10)
+            self.assertEqual(plistlib.loads(plist.read_bytes())["ProgramArguments"],
+                             [*args, "--retirement-directory", inbox])
+
     @staticmethod
     def registry(root: Path) -> Path:
         path = root / "private-identifiers.txt"

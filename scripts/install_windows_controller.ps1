@@ -81,13 +81,22 @@ if ($lanArguments.Length -gt 0) {
     $expectedArguments += " $lanArguments"
 }
 $expectedArguments += " --bluetooth $Bluetooth"
+function Format-RetirementDirectoryArgument {
+    param([string]$Path)
+    $Path = [IO.Path]::TrimEndingDirectorySeparator($Path)
+    # A final backslash would escape the closing quote in Windows argv parsing.
+    if ($Path.EndsWith('\')) { return "${Path}." }
+    return $Path
+}
+
 if ($RetirementDirectory) {
     if ($RetirementDirectory -match '["\r\n]' -or -not [IO.Path]::IsPathFullyQualified($RetirementDirectory) -or
         -not (Test-Path -LiteralPath $RetirementDirectory -PathType Container)) {
         throw 'RetirementDirectory must be an existing absolute directory.'
     }
-    $RetirementDirectory = (Get-Item -LiteralPath $RetirementDirectory).FullName.TrimEnd([IO.Path]::DirectorySeparatorChar)
-    $expectedArguments += " --retirement-directory `"$RetirementDirectory`""
+    $RetirementDirectory = (Get-Item -LiteralPath $RetirementDirectory).FullName
+    $retirementArgument = Format-RetirementDirectoryArgument $RetirementDirectory
+    $expectedArguments += " --retirement-directory `"$retirementArgument`""
 }
 
 function Get-AccountSid {
@@ -129,11 +138,17 @@ function Get-TreeHash {
     if (-not (Test-Path -LiteralPath $resolved -PathType Container)) {
         throw 'Installation credentials are missing.'
     }
-    $files = @(Get-ChildItem -LiteralPath $resolved -Recurse -Force -File | Sort-Object FullName)
+    $entries = @(Get-ChildItem -LiteralPath $resolved -Force | Where-Object {
+        $_.Name -cne '.retirement-floor' -and $_.Name -cnotlike '.local-retirement-*'
+    } | ForEach-Object {
+        $_
+        if ($_.PSIsContainer) { Get-ChildItem -LiteralPath $_.FullName -Recurse -Force }
+    })
+    $files = @($entries | Where-Object { -not $_.PSIsContainer } | Sort-Object FullName)
     if ($files.Count -eq 0 -or $files.Count -gt 64) {
         throw 'Installation credential file count is invalid.'
     }
-    if (Get-ChildItem -LiteralPath $resolved -Recurse -Force | Where-Object {
+    if ($entries | Where-Object {
         ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
     }) {
         throw 'Installation credentials must not contain links or reparse points.'
@@ -153,6 +168,15 @@ function Get-TreeHash {
     } finally {
         $sha.Dispose()
     }
+}
+
+function Test-ProgramRollbackAllowed {
+    param([bool]$MayHaveServed, [string]$Installation)
+    if ($MayHaveServed) { return $false }
+    $journal = Join-Path (Split-Path -Parent $Installation) 'device-retirements'
+    return -not ((Get-ChildItem -LiteralPath $journal -Filter '*.retirement.json' -File -Force -ErrorAction SilentlyContinue) -or
+        (Test-Path -LiteralPath (Join-Path $Installation '.retirement-floor')) -or
+        (Get-ChildItem -LiteralPath $Installation -Filter '.local-retirement-*' -Force -ErrorAction SilentlyContinue))
 }
 
 function Stop-InstalledProcess {
@@ -404,6 +428,7 @@ $hadPairing = $false
 $hadCli = $false
 $generationBefore = $null
 $credentialCommitAttempted = $false
+$newServiceMayHaveRun = $false
 $hadShortcut = $false
 $installMutex = $null
 $ownsInstallMutex = $false
@@ -511,6 +536,8 @@ if ($Mode -eq 'Apply') {
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Hidden `
         -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+    # An enabled login task can run even before the installer starts it explicitly.
+    $newServiceMayHaveRun = $true
     Register-ScheduledTask -TaskName $taskName -Action $action `
         -Principal $principal -Settings $settings -Trigger $trigger `
         -Description 'Keyferry always-on user-login controller: local control, nearby gateway, and authenticated tailnet route' `
@@ -568,17 +595,19 @@ if ($RevokeDevice) {
     if ($LASTEXITCODE -ne 0) { throw 'The installed device grant has not been retired.' }
 }
 $authorized = $false
+$hasInstallation = $false
 if (Test-Path -LiteralPath $installedInstallation) {
     $installationStatus = & $installedPairing installation-status --input $installedInstallation
     if ($LASTEXITCODE -ne 0) { throw 'Could not verify the installed credentials.' }
     $authorized = $installationStatus -ceq 'ready'
+    $hasInstallation = $true
 }
 if ($task.State -ne 'Running') {
     Start-ScheduledTask -TaskName $taskName
 }
 $deadline = [DateTime]::UtcNow.AddSeconds(10)
 do {
-    $daemonProcessId = if ($authorized) {
+    $daemonProcessId = if ($hasInstallation) {
         Get-InstalledDaemonProcessId
     } else {
         Get-InstalledDaemonCommandProcessId
@@ -589,18 +618,17 @@ do {
     Start-Sleep -Milliseconds 250
 } while ([DateTime]::UtcNow -lt $deadline)
 if ($null -eq $daemonProcessId) {
-    if ($authorized) {
+    if ($hasInstallation) {
         throw 'The installed daemon did not open its loopback control listener.'
     }
     throw 'The scheduled task did not run the installed daemon with its expected arguments.'
 }
 if ($RevokeDevice) {
-    if ($authorized) {
-        $inventory = & $installedCli devices | ConvertFrom-Json
-        if ($LASTEXITCODE -ne 0 -or @($inventory.devices | Where-Object { $_.id -ieq $RevokeDevice -and $_.link -cne 'retired' }).Count -ne 0) {
-            throw 'The running service did not verify removal of this device.'
-        }
-    } elseif (Get-NetTCPConnection -State Listen -OwningProcess $daemonProcessId -ErrorAction SilentlyContinue |
+    & $installedCli verify-retirement $RevokeDevice
+    if ($LASTEXITCODE -ne 0) { throw 'The running service did not report this retirement.' }
+}
+if ($hasInstallation -and -not $authorized) {
+    if (Get-NetTCPConnection -State Listen -OwningProcess $daemonProcessId -ErrorAction SilentlyContinue |
         Where-Object { $_.LocalAddress -ne '127.0.0.1' -or $_.LocalPort -ne 8042 }) {
         throw 'An installation without device grants still has a device or remote listener.'
     }
@@ -690,6 +718,11 @@ Write-Output "Verification OK: Keyferry is installed for $currentAccount as a co
             $allowProgramRollback = $false
             try { $allowProgramRollback = (Get-InstallationGeneration $installedInstallation) -ceq $generationBefore }
             catch { Write-Warning 'Could not determine which credentials were activated. Leaving the new programs in place.' }
+        }
+        if ($applyStarted -and -not $applySucceeded -and
+            -not (Test-ProgramRollbackAllowed $newServiceMayHaveRun $installedInstallation)) {
+            $allowProgramRollback = $false
+            Write-Warning 'The rollback cannot preserve the retirement floor. Leaving the new programs in place.'
         }
         if ($applyStarted -and -not $applySucceeded -and $allowProgramRollback) {
             Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue

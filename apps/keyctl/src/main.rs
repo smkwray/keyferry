@@ -689,6 +689,12 @@ fn run_command(client: &Client, args: Vec<String>) -> Result<(), ClientError> {
         Some("status") if args.len() == 2 => {
             print_json(&client.request("GET", &format!("/v1/devices/{}", args[1]), None)?)
         }
+        Some("verify-retirement") if args.len() == 2 => {
+            let device = uuid::Uuid::parse_str(&args[1])
+                .map_err(|_| ClientError("expected a device UUID".to_owned()))?;
+            let body = client.request("GET", &format!("/v1/devices/{device}"), None)?;
+            verify_retirement_status(&body, device)
+        }
         Some("devices") | Some("list") | Some("status") => {
             if args.len() != 1 {
                 return Err(ClientError(
@@ -877,6 +883,22 @@ fn required(args: &[String], index: usize, usage: &str) -> Result<String, Client
     args.get(index)
         .cloned()
         .ok_or_else(|| ClientError(format!("usage: keyctl {usage}")))
+}
+
+fn verify_retirement_status(body: &str, device: uuid::Uuid) -> Result<(), ClientError> {
+    let status: Value = serde_json::from_str(body)
+        .map_err(|_| ClientError("device status response is invalid".to_owned()))?;
+    if status["id"]
+        .as_str()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        != Some(device)
+        || status["link"] != "retired"
+    {
+        return Err(ClientError(
+            "the daemon has not reported the requested retirement".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn print_json(body: &str) -> Result<(), ClientError> {
@@ -2934,6 +2956,7 @@ fn sequence_result_json_with_transport(
 
 fn input_error_message(code: &str) -> Option<&'static str> {
     match code {
+        "device.retired" => Some("The device was retired before the forwarder could send this command."),
         "input.capability_required" => Some("Firmware rejected an unsupported input operation (CAPABILITY_REQUIRED); absolute-only pointer firmware cannot emit relative moves. Use eased absolute motion."),
         "input.invalid_mode" => Some("Firmware rejected input in its current mode (INVALID_MODE); absolute-only pointer firmware requires an absolute move before a press, click or scroll after boot. Glide from the known current position first."),
         _ => None,
@@ -3119,6 +3142,18 @@ fn print_help() {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn verifies_retirement_only_from_the_requested_daemon_device_status() {
+        let device = uuid::Uuid::from_bytes([0x7b; 16]);
+        let status = serde_json::json!({"id": device, "link": "retired"});
+        assert!(verify_retirement_status(&status.to_string(), device).is_ok());
+        assert!(verify_retirement_status(&status.to_string(), uuid::Uuid::nil()).is_err());
+        assert!(verify_retirement_status("{}", device).is_err());
+        let active = serde_json::json!({"id": device, "link": "authenticated"});
+        assert!(verify_retirement_status(&active.to_string(), device).is_err());
+        assert!(!needs_service(Some("verify-retirement")));
+    }
 
     #[cfg(unix)]
     #[test]

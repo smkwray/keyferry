@@ -184,15 +184,17 @@ async fn run(
         let daemon =
             keyferryd::Daemon::with_tls_transports(keyferryd::FileTokenStore::default(), devices)?;
         daemon.remember_device_models();
-        if !secret_stores.is_empty() {
-            daemon.enable_tailnet_forwarding(&secret_stores)?;
+        daemon.enable_tailnet_forwarding(&secret_stores)?;
+        for device in credentials.retired_devices() {
+            keyferry_gateway::InstallationCredentialSet::anchor_local_retirement(&path, *device)?;
+            daemon.block_retired_device(*device);
         }
-        let mut retirements = keyferryd::RetirementSync::new(
+        let retirements = keyferryd::RetirementSync::new(
             &path,
             options.retirement_directory,
-            credentials.identity(),
+            credentials.shared_identity(),
         );
-        retirements.start(&daemon)?;
+        retirements.start(&daemon).await?;
         retirement_watch = Some(retirements);
         keyferryd::daemon_log!(
             "keyferryd ready for {} owner-authorized Keyferry device(s)",
@@ -795,6 +797,24 @@ mod tests {
         .expect("parse direct tailnet surface");
         assert_eq!(options.tailnet_address, Some("100.64.0.5".parse().unwrap()));
         assert_eq!(options.tailnet_port, Some(18_043));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fleet_retirement_accepts_an_absolute_drive_root_inbox() {
+        for root in [r"D:\", r"D:\."] {
+            let options = parse_options(&[
+                "--installation".to_owned(),
+                "installation".to_owned(),
+                "--retirement-directory".to_owned(),
+                root.to_owned(),
+            ])
+            .unwrap();
+            assert_eq!(
+                options.retirement_directory.as_deref(),
+                Some(std::path::Path::new(root))
+            );
+        }
     }
 
     #[test]

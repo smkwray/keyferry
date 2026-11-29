@@ -550,6 +550,8 @@ pub struct DeviceView {
     pub link: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retirement_sequence: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retirement_holders: Vec<retirement::HolderView>,
     /// The owner controller holding the device's session when `link_path` is `tailnet`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
@@ -2010,6 +2012,7 @@ struct DaemonInner {
     epoch: Uuid,
     devices: HashMap<String, DeviceHandle>,
     retired: Mutex<HashMap<String, u64>>,
+    retirement_sync: std::sync::OnceLock<RetirementSync>,
     #[cfg(test)]
     metadata: Mutex<Vec<EventRecord>>,
     events: broadcast::Sender<EventRecord>,
@@ -2390,6 +2393,7 @@ impl Daemon {
             epoch,
             devices,
             retired: Mutex::default(),
+            retirement_sync: std::sync::OnceLock::new(),
             #[cfg(test)]
             metadata: Mutex::new(Vec::new()),
             events,
@@ -2462,12 +2466,30 @@ impl Daemon {
     /// Called only with verified records, before exposing durable acknowledgment.
     fn apply_retirement(&self, record: &keyferry_gateway::retirement::Record) {
         let id = Uuid::from_bytes(record.device_id()).to_string();
-        self.inhibit_retired_device(&id);
-        let mut routes = self.0.owner_routes.lock().expect("owner route lock");
-        routes.retain(|(device, _), _| device != &id);
+        self.block_retired_device(record.device_id());
         let mut retired = self.0.retired.lock().expect("retirement state lock");
         let floor = retired.entry(id).or_default();
         *floor = (*floor).max(record.sequence());
+    }
+
+    /// Local grant removal and verified records whose durability is pending both deny admission.
+    /// Only an owner-signed record supplies a retirement sequence.
+    pub fn block_retired_device(&self, device: [u8; 16]) {
+        let id = Uuid::from_bytes(device).to_string();
+        if self.retirement_sequence(&id).is_none() {
+            self.inhibit_retired_device(&id);
+            self.0
+                .owner_routes
+                .lock()
+                .expect("owner route lock")
+                .retain(|(device, _), _| device != &id);
+            self.0
+                .retired
+                .lock()
+                .expect("retirement state lock")
+                .entry(id)
+                .or_default();
+        }
     }
 
     fn inhibit_retired_device(&self, id: &str) {
@@ -2537,6 +2559,11 @@ impl Daemon {
     }
 
     fn forwarder(&self) -> Option<Arc<forward::Forwarder>> {
+        self.retirement_forwarder()
+            .filter(|forwarder| forwarder.device_ids().next().is_some())
+    }
+
+    fn retirement_forwarder(&self) -> Option<Arc<forward::Forwarder>> {
         self.0.forwarder.get().cloned()
     }
 
@@ -2703,6 +2730,7 @@ impl Daemon {
         // routes, which require fresh device proof.
         Self::base_routes()
             .merge(capture::peer_routes())
+            .route("/v2/retirements/{page}", post(retirement::exchange))
             .route("/v2/devices/{id}/route-proof", get(route_proof))
             .route(
                 "/v2/devices/{id}/route-leases/{installation}",
@@ -3486,7 +3514,18 @@ impl Daemon {
                 transport: "tls".to_owned(),
                 link_path: None,
                 link: "retired".to_owned(),
-                retirement_sequence: Some(sequence),
+                retirement_sequence: (sequence != 0).then_some(sequence),
+                retirement_holders: self
+                    .0
+                    .retirement_sync
+                    .get()
+                    .filter(|_| sequence != 0)
+                    .and_then(|sync| {
+                        Uuid::parse_str(id)
+                            .ok()
+                            .map(|id| sync.holders(*id.as_bytes(), sequence))
+                    })
+                    .unwrap_or_default(),
                 via: None,
                 mode: "locked".to_owned(),
                 armed: false,
@@ -6411,6 +6450,7 @@ async fn owner_callback(
         Some(body),
         CALLBACK_TIMEOUT,
         MAX_RESPONSE_BYTES,
+        None,
     )
     .await
     {
@@ -7468,6 +7508,7 @@ fn view_from_runtime(id: &str, device: &DeviceRuntime, link_path: Option<String>
             .is_none_or(|deadline| Instant::now() < deadline);
     DeviceView {
         retirement_sequence: None,
+        retirement_holders: Vec::new(),
         id: id.to_owned(),
         label: device.label.clone(),
         transport: device.transport_name.clone(),

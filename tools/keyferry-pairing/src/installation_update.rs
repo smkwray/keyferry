@@ -89,13 +89,12 @@ pub(super) fn publish(
         }
         let staged = load(&stage)?;
         let authority = staged.identity();
-        let retired = keyferry_gateway::retirement::read(
-            &keyferry_gateway::retirement::local_directory(existing),
+        let retired = keyferry_gateway::retirement::read_local(
+            existing,
             authority.owner_id(),
             authority.owner_ca_der(),
-            true,
         )
-        .map_err(|_| "the installed retirement journal is invalid")?;
+        .map_err(|_| "the installed retirement journal is unavailable")?;
         if staged.iter().any(|grant| {
             retired.contains_key(&grant.device_id())
                 && current
@@ -128,6 +127,10 @@ pub(super) fn publish(
             #[cfg(unix)]
             super::sync_private_directory(existing)?;
             before_commit(&generation)?;
+            if let Some(device) = device {
+                InstallationCredentialSet::anchor_local_retirement(existing, device)
+                    .map_err(|_| "could not retain the local device retirement")?;
+            }
             let marker =
                 serde_json::to_vec(&selection).map_err(|_| "could not encode generation")?;
             // A failure can be ambiguous after rename. Never remove a generation

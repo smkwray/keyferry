@@ -266,6 +266,7 @@ pub(crate) struct Forwarder {
     credentials: HashMap<String, InstallationTlsSecretStore>,
     connector: TlsConnector,
     peers: Box<dyn PeerSource>,
+    retirement_daemon: std::sync::OnceLock<std::sync::Weak<crate::DaemonInner>>,
     state: Mutex<ForwardState>,
     retired: Mutex<HashSet<String>>,
     refreshing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -278,11 +279,7 @@ impl Forwarder {
         stores: &InstallationTlsSecretSet,
         peers: Box<dyn PeerSource>,
     ) -> Result<Self, DaemonError> {
-        let first = stores
-            .iter()
-            .next()
-            .ok_or_else(|| DaemonError::Tls("forwarding requires an installation".to_owned()))?;
-        let installation_id = first.installation_id();
+        let installation_id = stores.identity().installation_id();
         let mut credentials = HashMap::with_capacity(stores.len());
         for store in stores.iter() {
             if store.installation_id() != installation_id {
@@ -295,19 +292,93 @@ impl Forwarder {
                 store.clone(),
             );
         }
-        let connector = first
-            .remote_tls_connector()
+        let connector = crate::tls::owner_tls_connector(stores.identity())
             .map_err(|error| DaemonError::Tls(error.to_string()))?;
         Ok(Self {
             installation_id,
             credentials,
             connector,
             peers,
+            retirement_daemon: std::sync::OnceLock::new(),
             state: Mutex::new(ForwardState::default()),
             retired: Mutex::default(),
             refreshing: Mutex::default(),
             captures: Mutex::new(HashMap::new()),
             capture_inventory: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn attach_retirement_sync(&self, daemon: &Daemon) {
+        let _ = self.retirement_daemon.set(Arc::downgrade(&daemon.0));
+    }
+
+    async fn sync_retirement_peer(&self, route: &Route) {
+        let Some(daemon) = self
+            .retirement_daemon
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map(Daemon)
+        else {
+            return;
+        };
+        let Some(sync) = daemon.0.retirement_sync.get() else {
+            return;
+        };
+        for page in 0..64 {
+            let local = sync.snapshot(page);
+            let Ok(body) = serde_json::to_vec(&local) else {
+                return;
+            };
+            let path = format!("{}/{page}", crate::retirement::PEER_PATH);
+            let OwnerExchange::Response {
+                status: 200, body, ..
+            } = owner_exchange(
+                &self.connector,
+                &route.installation_id,
+                route.control,
+                "POST",
+                &path,
+                Some(&body),
+                CONTROL_TIMEOUT,
+                crate::retirement::PEER_LIMIT + MAX_RESPONSE_HEADER,
+                None,
+            )
+            .await
+            else {
+                return;
+            };
+            let Ok(remote) = serde_json::from_slice::<crate::retirement::PeerRetirements>(&body)
+            else {
+                return;
+            };
+            let more = local.more || remote.more;
+            sync.receive(&daemon, remote);
+            if !more {
+                return;
+            }
+        }
+        crate::daemon_log!("retirement peer exchange reached its page limit");
+    }
+
+    pub(crate) async fn sync_retirements(self: &Arc<Self>) {
+        let mut exchanges = JoinSet::new();
+        for peer in self.peers.peers().await {
+            let forwarder = Arc::clone(self);
+            exchanges.spawn(async move {
+                if let Some(route) = forwarder.retirement_route(&peer).await {
+                    forwarder.sync_retirement_peer(&route).await;
+                }
+            });
+        }
+        while exchanges.join_next().await.is_some() {}
+    }
+
+    async fn retirement_route(&self, peer: &TailnetPeer) -> Option<Route> {
+        let installation_id = probe_candidate(peer).await?;
+        (installation_id != self.installation_id).then(|| Route {
+            installation_id,
+            control: SocketAddr::new(peer.address, peer.control_port),
+            name: peer.name.as_deref().map(display_name),
         })
     }
 
@@ -472,6 +543,7 @@ impl Forwarder {
             Some(&body),
             keyferry_capture::frames::FRAME_WAIT + Duration::from_secs(5),
             crate::capture::MAX_WIRE + MAX_RESPONSE_HEADER,
+            Some((self, request.device.as_str())),
         )
         .await
         {
@@ -543,9 +615,11 @@ impl Forwarder {
                 body,
                 timeout,
                 MAX_FORWARD_RESPONSE,
+                device.map(|device| (self, device)),
             )
             .await;
             if attempt == 2
+                || matches!(response, OwnerExchange::NotSent("device.retired"))
                 || !(matches!(response, OwnerExchange::NotSent(_))
                     || method == "GET" && matches!(response, OwnerExchange::Uncertain(_)))
             {
@@ -758,13 +832,11 @@ impl Forwarder {
         }
         let mut probes = JoinSet::new();
         for peer in self.peers.peers().await {
+            let forwarder = Arc::clone(&self);
             probes.spawn(async move {
-                let installation_id = probe_candidate(&peer).await?;
-                Some(Route {
-                    installation_id,
-                    control: SocketAddr::new(peer.address, peer.control_port),
-                    name: peer.name.as_deref().map(display_name),
-                })
+                let route = forwarder.retirement_route(&peer).await?;
+                forwarder.sync_retirement_peer(&route).await;
+                Some(route)
             });
         }
         let mut candidates = Vec::<Route>::new();
@@ -1178,7 +1250,7 @@ impl Forwarder {
                     if new_pin {
                         self.unpin_command(command_id);
                     }
-                    self.failed(device, Some(&route), reason, route_unavailable())
+                    self.failed(device, Some(&route), reason, not_sent(command_id, reason))
                 }
                 OwnerExchange::Response {
                     status,
@@ -1967,6 +2039,25 @@ fn route_unavailable() -> Response {
     ApiError::unavailable("tailnet_route.unavailable").into_response()
 }
 
+fn not_sent(command_id: Uuid, reason: &'static str) -> Response {
+    let error = if reason == "device.retired" {
+        reason
+    } else {
+        "tailnet_route.unavailable"
+    };
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "error": error,
+            "outcome": CommandOutcome::Rejected,
+            "command_id": command_id,
+            "possible_start": false,
+            "message": "command not sent",
+        })),
+    )
+        .into_response()
+}
+
 fn route_uncertain(command_id: Option<String>) -> Response {
     ApiError::uncertain("tailnet_route.uncertain", command_id).into_response()
 }
@@ -2014,6 +2105,7 @@ pub(crate) async fn owner_exchange(
     body: Option<&[u8]>,
     timeout: Duration,
     max_response: usize,
+    gate: Option<(&Forwarder, &str)>,
 ) -> OwnerExchange {
     let Ok(server_name) = keyferry_gateway::installation_gateway_name(installation_id) else {
         return OwnerExchange::NotSent("owner_route.server_name");
@@ -2046,13 +2138,53 @@ pub(crate) async fn owner_exchange(
         "{method} {path} HTTP/1.1\r\nHost: {server_name}\r\nAccept: application/json\r\n{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let exchanged = time::timeout(timeout, async {
-        tls.write_all(head.as_bytes()).await?;
-        tls.write_all(body).await?;
-        tls.flush().await?;
-        read_http_response(&mut tls, max_response).await
-    })
-    .await;
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+    let mut attempted = false;
+    let deadline = time::Instant::now() + timeout;
+    let written = {
+        let mut write = std::pin::pin!(async {
+            tls.write_all(head.as_bytes()).await?;
+            tls.write_all(body).await?;
+            tls.flush().await
+        });
+        time::timeout_at(
+            deadline,
+            poll_fn(|cx| {
+                // Serialize each write poll with retirement. The lock never spans an await.
+                let retired = gate.map(|(forwarder, device)| {
+                    (
+                        forwarder
+                            .retired
+                            .lock()
+                            .expect("forwarding retirement lock"),
+                        device,
+                    )
+                });
+                if retired
+                    .as_ref()
+                    .is_some_and(|(retired, device)| retired.contains(*device))
+                {
+                    return Poll::Ready(Err("device.retired"));
+                }
+                attempted = true;
+                write
+                    .as_mut()
+                    .poll(cx)
+                    .map(|result| result.map_err(|_| "owner_route.io_failed"))
+            }),
+        )
+        .await
+    };
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) if !attempted => return OwnerExchange::NotSent(reason),
+        Ok(Err(reason)) => return OwnerExchange::Uncertain(reason),
+        Err(_) => return OwnerExchange::Uncertain("owner_route.write_timeout"),
+    }
+    let exchanged = time::timeout_at(deadline, read_http_response(&mut tls, max_response)).await;
     let response = match exchanged {
         Ok(Ok(response)) => response,
         Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
@@ -2805,7 +2937,7 @@ mod tests {
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
-            .header(AUTHORIZATION, format!("Bearer {FORWARDER_TOKEN}"));
+            .header(AUTHORIZATION, format!("Bearer {}", daemon.token()));
         let body = match body {
             Some(body) => {
                 request = request.header(header::CONTENT_TYPE, "application/json");
@@ -3363,6 +3495,197 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fleet_retirement_crosses_owner_mtls_with_signed_ack_and_offline_roster() {
+        use keyferry_gateway::{retirement, InstallationCredentialSet};
+        let h = harness(None, FORWARDER_SECRET).await;
+        let current = h.root.join("current-inbox");
+        let stalled = h.root.join("stalled-inbox");
+        std::fs::create_dir(&stalled).unwrap();
+        retirement::publish(&current, &h.owner.retirement(DEVICE, 4)).unwrap();
+        let holder = InstallationCredentialSet::load(h.root.join("holder")).unwrap();
+        let forwarder = InstallationCredentialSet::load(h.root.join("forwarder")).unwrap();
+        let offline = InstallationCredentialSet::load(h.root.join("eyes")).unwrap();
+        let offline_id = Uuid::from_bytes(offline.identity().installation_id()).to_string();
+        retirement::HolderNotice::registration(
+            offline.identity().installation_id(),
+            offline.identity().desktop_client_certificate_der(),
+        )
+        .publish(&current, OWNER)
+        .unwrap();
+        crate::RetirementSync::new(
+            &h.root.join("first/installation"),
+            Some(current.clone()),
+            holder.shared_identity(),
+        )
+        .start(&h.holder)
+        .await
+        .unwrap();
+        let sync = crate::RetirementSync::new(
+            &h.root.join("second/installation"),
+            Some(stalled.clone()),
+            forwarder.shared_identity(),
+        );
+        sync.start(&h.forwarder).await.unwrap();
+        assert_eq!(h.forwarder.retirement_sequence(&device_id()), None);
+        let watch = tokio::spawn(sync.watch(h.forwarder.clone()));
+        let path = format!("/v1/devices/{}", device_id());
+        let assert_status = |view: &Value| {
+            assert_eq!(view["retirement_sequence"], 4);
+            let holders = view["retirement_holders"].as_array().unwrap();
+            assert_eq!(holders.len(), 3, "{view}");
+            for holder in holders {
+                if holder["holder_id"] == offline_id {
+                    assert_eq!(holder["status"], "pending");
+                } else {
+                    assert_eq!(holder["status"], "confirmed");
+                    assert_eq!(holder["sequence"], 4);
+                    assert!(holder["acknowledged_at_unix"].as_u64().unwrap() > 0);
+                }
+            }
+        };
+        time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (_, first) = call(&h.holder, "GET", &path, None).await;
+                let (_, second) = call(&h.forwarder, "GET", &path, None).await;
+                if [first.clone(), second.clone()].iter().all(|view| {
+                    view["retirement_holders"]
+                        .as_array()
+                        .is_some_and(|holders| {
+                            holders
+                                .iter()
+                                .filter(|holder| holder["status"] == "confirmed")
+                                .count()
+                                == 2
+                        })
+                }) {
+                    assert_status(&first);
+                    assert_status(&second);
+                    break;
+                }
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        watch.abort();
+        let _ = watch.await;
+        assert!(
+            retirement::read(&stalled, OWNER, forwarder.identity().owner_ca_der(), false)
+                .unwrap()
+                .is_empty()
+        );
+        let ack =
+            retirement::read_holders(&stalled, OWNER, forwarder.identity().owner_ca_der(), false)
+                .unwrap()
+                .into_iter()
+                .find(|notice| notice.ack().is_some())
+                .unwrap();
+        assert_eq!(ack.holder(), forwarder.identity().installation_id());
+        let mut forged = serde_json::to_value(ack).unwrap();
+        forged["ack"]["sequence"] = 5.into();
+        let forged: retirement::HolderNotice = serde_json::from_value(forged).unwrap();
+        assert!(forged
+            .verify(OWNER, forwarder.identity().owner_ca_der())
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn fleet_retirement_during_tls_connect_sends_no_request() {
+        let received = Received::default();
+        let h = harness_with(None, FORWARDER_SECRET, Some(received.clone())).await;
+        let forwarder = h.forwarder.forwarder().unwrap();
+        let (_, devices) = call(&h.forwarder, "GET", "/v1/devices", None).await;
+        assert_eq!(devices["devices"][0]["link"], "authenticated");
+        let mut route = forwarder.state().holders[&device_id()].route.clone();
+        let upstream = route.control;
+        let gated = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        route.control = gated.local_addr().unwrap();
+        let (pending_tx, pending_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let proxy = tokio::spawn(async move {
+            let (mut client, _) = gated.accept().await.unwrap();
+            pending_tx.send(()).unwrap();
+            resume_rx.await.unwrap();
+            let mut server = TcpStream::connect(upstream).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        });
+        let command = Uuid::now_v7();
+        let send = tokio::spawn(async move {
+            let path = format!("/v1/devices/{}/sequences", device_id());
+            let body = serde_json::to_vec(&sequence(command)).unwrap();
+            forwarder
+                .exchange(&route, "POST", &path, Some(&body), COMMAND_TIMEOUT)
+                .await
+        });
+        time::timeout(CONTROL_TIMEOUT, pending_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        h.forwarder.apply_retirement(&h.owner.retirement(DEVICE, 1));
+        assert_eq!(h.forwarder.retirement_sequence(&device_id()), Some(1));
+        resume_tx.send(()).unwrap();
+        assert!(matches!(
+            send.await.unwrap(),
+            OwnerExchange::NotSent("device.retired")
+        ));
+        time::timeout(CONTROL_TIMEOUT, proxy)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(received
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(path, _)| !path.ends_with("/sequences")));
+        assert_eq!(h.holder_device.execution_count(command), 0);
+    }
+
+    #[tokio::test]
+    async fn fleet_retirement_ignores_bad_inbox_files_and_keeps_other_device_admitted() {
+        use keyferry_gateway::{retirement, InstallationCredentialSet};
+        let h = harness(None, FORWARDER_SECRET).await;
+        let source = h.root.join("inbox");
+        let creds = InstallationCredentialSet::load(h.root.join("holder")).unwrap();
+        let mut forged = serde_json::to_value(h.owner.retirement(DEVICE, 1)).unwrap();
+        forged["sequence"] = 2.into();
+        retirement::publish(&source, &serde_json::from_value(forged).unwrap()).unwrap();
+        let file = std::fs::read_dir(&source)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::write(&file, b"{").unwrap();
+        let mut forged = serde_json::to_value(h.owner.retirement(DEVICE, 1)).unwrap();
+        forged["sequence"] = 3.into();
+        retirement::publish(&source, &serde_json::from_value(forged).unwrap()).unwrap();
+        let retired = [0x92; 16];
+        retirement::publish(&source, &h.owner.retirement(retired, 1)).unwrap();
+        crate::RetirementSync::new(
+            &h.root.join("holder"),
+            Some(source),
+            creds.shared_identity(),
+        )
+        .start(&h.holder)
+        .await
+        .unwrap();
+        assert_eq!(
+            h.holder
+                .retirement_sequence(&Uuid::from_bytes(retired).to_string()),
+            Some(1)
+        );
+        assert_eq!(h.holder.retirement_sequence(&device_id()), None);
+        let (_, view) = call(
+            &h.holder,
+            "GET",
+            &format!("/v1/devices/{}", device_id()),
+            None,
+        )
+        .await;
+        assert_eq!(view["link"], "authenticated");
+    }
+
+    #[tokio::test]
     async fn fleet_retirement_denies_stale_forwarder_and_preserves_each_holders_floor() {
         use keyferry_gateway::{retirement, InstallationCredentialSet};
         let h = harness(None, FORWARDER_SECRET).await;
@@ -3371,9 +3694,12 @@ mod tests {
         let holder_install = h.root.join("holder-state/installation");
         let forwarder_install = h.root.join("forwarder-state/installation");
         let creds = InstallationCredentialSet::load(h.root.join("holder")).unwrap();
-        let mut holder_sync =
-            crate::RetirementSync::new(&holder_install, Some(source.clone()), creds.identity());
-        holder_sync.start(&h.holder).unwrap();
+        let holder_sync = crate::RetirementSync::new(
+            &holder_install,
+            Some(source.clone()),
+            creds.shared_identity(),
+        );
+        holder_sync.start(&h.holder).await.unwrap();
         let (_, devices) = call(&h.forwarder, "GET", "/v1/devices", None).await;
         assert_eq!(devices["devices"][0]["link"], "authenticated");
 
@@ -3399,27 +3725,31 @@ mod tests {
         assert_eq!(h.forwarder.retirement_sequence(&device_id()), None);
 
         let forward_creds = InstallationCredentialSet::load(h.root.join("forwarder")).unwrap();
-        let mut forward_sync = crate::RetirementSync::new(
+        let forward_sync = crate::RetirementSync::new(
             &forwarder_install,
             Some(source.clone()),
-            forward_creds.identity(),
+            forward_creds.shared_identity(),
         );
-        forward_sync.start(&h.forwarder).unwrap();
+        forward_sync.start(&h.forwarder).await.unwrap();
         let (_, devices) = call(&h.forwarder, "GET", "/v1/devices", None).await;
         assert_eq!(devices["devices"][0]["link"], "retired");
         assert_eq!(devices["devices"][0]["retirement_sequence"], 9);
         watch.abort();
+        let _ = watch.await;
         let lower = h.root.join("restored-inbox");
         retirement::publish(&lower, &h.owner.retirement(DEVICE, 3)).unwrap();
         for (install, identity) in [
-            (&holder_install, creds.identity()),
-            (&forwarder_install, forward_creds.identity()),
+            (&holder_install, creds.shared_identity()),
+            (&forwarder_install, forward_creds.shared_identity()),
         ] {
+            let journal = retirement::local_directory(install);
+            std::fs::remove_dir_all(journal).unwrap();
             let restarted =
                 Daemon::with_tls_transports(MemoryTokenStore::new(FORWARDER_TOKEN), Vec::new())
                     .unwrap();
             crate::RetirementSync::new(install, Some(lower.clone()), identity)
                 .start(&restarted)
+                .await
                 .unwrap();
             let (status, device) = call(
                 &restarted,

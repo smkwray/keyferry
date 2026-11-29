@@ -120,18 +120,25 @@ device='DEVICE-UUID'
   "$HOME/Applications/Keyferry.app/Contents/MacOS/keyferry-pairing" retire-device --owner-kit "$kit" --device "$device"
 ```
 
-Leave the controllers online so they receive the signed record. Compare its `retirement_sequence`
-with the output of `keyctl status DEVICE-UUID` or `keyctl devices` on every authorized computer,
-using remote administration if needed. A controller has acknowledged when the X4 reports
-`"link": "retired"` and its `retirement_sequence` is at least the sequence the command printed.
-A controller that is offline or whose sync is stalled stays pending. Keep its Keyferry service
-stopped until its retirement folder has caught up, then start the service and confirm the same
-status. A controller that has acknowledged rejects the X4 directly and when asked to relay it.
+Leave the controllers online. They exchange owner-signed retirements through the synced directory
+and over the owner-authenticated Tailscale connection. Run `keyctl status DEVICE-UUID` on an updated
+controller. Its `retirement_sequence` should reach the sequence the command printed. The
+`retirement_holders` list shows the installation ID of each known controller and marks the
+controller answering the request with `local: true`. A `confirmed`
+entry has a signed acknowledgment at that sequence or higher. A `pending` entry has yet to
+provide one. A stalled sync can catch up through Tailscale. A controller with neither path can
+still accept the old grant and stays pending. Keep it out of service until it confirms.
+
+Newly issued installations are registered when the owner issues their credentials. An older
+installation joins the roster when its updated daemon reaches the shared directory or an updated
+peer. Compare the holder IDs with the computers you authorized. Treat any older installation
+missing from the roster as pending until it connects and confirms.
 
 For later cleanup, remove the old grant files with `install.ps1 -RevokeDevice DEVICE-UUID` or
 `install.sh --revoke-device DEVICE-UUID`. Use the usual Plan, Apply and Verify modes with the
 current controller release. Keep the updated owner kit and controller state when restoring backups.
-Provision any replacement board with a new device identity.
+Keep the signed retirement records alongside the kit. A retired UUID cannot be reissued. Its
+retirement frees an active slot in the kit, so provision its replacement with a new device identity.
 
 ## Controller network
 

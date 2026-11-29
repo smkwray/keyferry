@@ -127,6 +127,7 @@ transaction_rollback=
 launch_agent_backup=
 plist_stage=
 apply_started=false
+new_service_may_have_run=false
 credential_commit_attempted=false
 generation_before=
 apply_succeeded=false
@@ -174,18 +175,23 @@ fi
 
 tree_hash() {
     root=$1
-    files=$(find "$root" -type f | LC_ALL=C sort)
+    files=$(credential_files "$root" | LC_ALL=C sort)
     [ -n "$files" ] || return 1
     count=$(printf '%s\n' "$files" | wc -l | tr -d ' ')
     [ "$count" -le 64 ] || return 1
-    total=$(find "$root" -type f -exec stat -f '%z' {} \; | awk '{sum += $1} END {print sum + 0}')
+    total=$(printf '%s\n' "$files" | while IFS= read -r path; do stat -f '%z' "$path"; done |
+        awk '{sum += $1} END {print sum + 0}')
     [ "$total" -le 32768 ] || return 1
     (
         cd "$root"
-        find . -type f -print | LC_ALL=C sort | while IFS= read -r path; do
+        credential_files . | LC_ALL=C sort | while IFS= read -r path; do
             shasum -a 256 "$path"
         done
     ) | shasum -a 256 | awk '{print $1}'
+}
+
+credential_files() {
+    find "$1" -path "$1/.retirement-floor" -prune -o -path "$1/.local-retirement-*" -prune -o -type f -print
 }
 
 # launchd unloads a booted-out job asynchronously while the daemon closes its stick sessions.
@@ -215,6 +221,11 @@ cleanup() {
     status=$?
     trap - EXIT HUP INT TERM
     allow_program_rollback=true
+    if [ "$new_service_may_have_run" = true ] || [ -e "$installed_installation/.retirement-floor" ] ||
+       [ -n "$(find "$state_root/device-retirements" -name '*.retirement.json' -type f -print -quit 2>/dev/null)" ] ||
+       [ -n "$(find "$installed_installation" -maxdepth 1 -name '.local-retirement-*' -print -quit 2>/dev/null)" ]; then
+        allow_program_rollback=false
+    fi
     if [ "$credential_commit_attempted" = true ] && [ -d "$installed_installation" ]; then
         # Keep the programs that understand the committed generation.
         if ! active=$("$installed_pairing" installation-generation --input "$installed_installation") ||
@@ -408,8 +419,10 @@ if [ "$mode" = Apply ]; then
     argument_index=$((argument_index + 1))
     /usr/libexec/PlistBuddy -c "Add :ProgramArguments:$argument_index string $bluetooth" "$plist_stage"
     if [ -n "$retirement_directory" ]; then
-        plutil -append ProgramArguments -string --retirement-directory "$plist_stage"
-        plutil -append ProgramArguments -string "$retirement_directory" "$plist_stage"
+        argument_index=$((argument_index + 1))
+        plutil -insert "ProgramArguments.$argument_index" -string --retirement-directory "$plist_stage"
+        argument_index=$((argument_index + 1))
+        plutil -insert "ProgramArguments.$argument_index" -string "$retirement_directory" "$plist_stage"
     fi
     # CoreBluetooth/TCC requires the logged-in user session: use a LaunchAgent, not a
     # system LaunchDaemon. The daemon owns its BLE helper; closing the UI changes neither.
@@ -430,6 +443,7 @@ if [ "$mode" = Apply ]; then
         credential_commit_attempted=true
         "$installed_pairing" "$@"
     fi
+    new_service_may_have_run=true
     launchctl enable "$launch_domain/$launch_label"
     launchctl bootstrap "$launch_domain" "$launch_agent"
 fi
@@ -450,11 +464,13 @@ fi
 if [ -n "$revoke_device" ]; then
     "$installed_pairing" verify-installation-revoked --input "$installed_installation" --device "$revoke_device"
 fi
-# An installation without grants waits without opening listeners.
+# An empty installation still serves local retirement status.
 authorized=false
+has_installation=false
 if [ -d "$installed_installation" ]; then
     installation_status=$("$installed_pairing" installation-status --input "$installed_installation")
     [ "$installation_status" != ready ] || authorized=true
+    has_installation=true
 fi
 plutil -lint "$launch_agent" >/dev/null
 expected_command="$installed_daemon --installation $installed_installation$lan_arguments --bluetooth $bluetooth"
@@ -485,7 +501,7 @@ while [ "$attempts" -lt 40 ]; do
     if [ -n "$daemon_pid" ]; then
         daemon_command=$(ps -ww -p "$daemon_pid" -o command= 2>/dev/null || true)
         if [ "$daemon_command" = "$expected_command" ] && {
-            [ "$authorized" = false ] ||
+            [ "$has_installation" = false ] ||
             "$lsof_command" -nP -a -p "$daemon_pid" -iTCP:8042 -sTCP:LISTEN 2>/dev/null |
                 grep -q '127\.0\.0\.1:8042 (LISTEN)'
         }; then
@@ -501,21 +517,13 @@ done
     exit 1
 }
 if [ -n "$revoke_device" ]; then
-    if [ "$authorized" = true ]; then
-        inventory=$("$installed_cli" devices)
-        if printf '%s\n' "$inventory" | grep -Fiq -- "$revoke_device"; then
-            device_id=$(printf '%s' "$revoke_device" | tr '[:upper:]' '[:lower:]')
-            status=$("$installed_cli" status "$device_id")
-            printf '%s\n' "$status" | grep -Eq '"link"[[:space:]]*:[[:space:]]*"retired"' || {
-                echo "the running service still grants the retired device" >&2
-                exit 1
-            }
-        fi
-    elif "$lsof_command" -nP -a -p "$daemon_pid" -iTCP -sTCP:LISTEN 2>/dev/null |
-         awk '/\(LISTEN\)/ && !/127\.0\.0\.1:8042 \(LISTEN\)/ {found = 1} END {exit !found}'; then
-        echo "an installation without device grants still has a device or remote listener" >&2
-        exit 1
-    fi
+    "$installed_cli" verify-retirement "$revoke_device"
+fi
+if [ "$has_installation" = true ] && [ "$authorized" = false ] &&
+   "$lsof_command" -nP -a -p "$daemon_pid" -iTCP -sTCP:LISTEN 2>/dev/null |
+   awk '/\(LISTEN\)/ && !/127\.0\.0\.1:8042 \(LISTEN\)/ {found = 1} END {exit !found}'; then
+    echo "an installation without device grants still has a device or remote listener" >&2
+    exit 1
 fi
 [ "$authorized" = true ] || lan_interfaces=
 for name in $lan_interfaces; do

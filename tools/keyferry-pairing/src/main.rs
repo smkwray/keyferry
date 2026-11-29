@@ -51,7 +51,7 @@ const MAX_GATEWAY_CREDENTIAL_BYTES: usize = 4096;
 const MATERIALIZE_OUTPUT_ENV: &str = "KEYFERRY_PAIRING_OUTPUT_DIR";
 const PAIRING_BUNDLE_ENV: &str = "KEYFERRY_PAIRING_BUNDLE";
 const GENERATED_HEADER: &str = "keyferry_hil_private.h";
-const OWNER_KIT_MAX_BYTES: u64 = 16 * 1024;
+const OWNER_KIT_MAX_BYTES: u64 = owner_kit::MAX_OWNER_KIT_BYTES as u64;
 const SECRET_LINE_MAX_BYTES: u64 = 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -1371,6 +1371,14 @@ fn create_owner_kit(
 }
 
 fn add_owner_device(owner_kit_path: &Path, input: &mut dyn Read) -> Result<[u8; 16], &'static str> {
+    add_owner_device_from(owner_kit_path, owner_kit_path, input)
+}
+
+fn add_owner_device_from(
+    owner_kit_path: &Path,
+    retirement_source: &Path,
+    input: &mut dyn Read,
+) -> Result<[u8; 16], &'static str> {
     let _authority = lock_owner_kit(owner_kit_path)?;
     let metadata =
         fs::symlink_metadata(owner_kit_path).map_err(|_| "owner-kit file is absent or invalid")?;
@@ -1399,6 +1407,7 @@ fn add_owner_device(owner_kit_path: &Path, input: &mut dyn Read) -> Result<[u8; 
             recovery_secret,
             random_array::<16>()?,
             random_array::<12>()?,
+            Some(retirement_source),
         )
         .map_err(|_| "owner-kit authentication or device addition failed")?;
         replace_private_durable(owner_kit_path, &changed)
@@ -1454,13 +1463,17 @@ fn retire_owner_device(
         device,
         random_array()?,
         random_array()?,
+        path,
     )
     .map_err(|_| "owner-kit authentication or device retirement failed")?;
-    if let Some(updated) = updated {
-        replace_private_durable(path, &updated)?;
-    }
+    keyferry_gateway::retirement::anchor(
+        &keyferry_gateway::retirement::local_directory(path),
+        &record,
+    )
+    .map_err(|_| "could not retain retirement in the owner's local journal")?;
+    replace_private_durable(path, &updated)?;
     let directory = path.with_file_name(keyferry_gateway::retirement::DIRECTORY);
-    keyferry_gateway::retirement::publish(&directory, &record).map_err(|_| {
+    keyferry_gateway::retirement::anchor(&directory, &record).map_err(|_| {
         "retirement is saved in the owner kit but could not be published; retry the same command"
     })?;
     Ok(record)
@@ -1471,12 +1484,7 @@ fn issue_installation(
     output: &Path,
     input: &mut dyn Read,
 ) -> Result<(), &'static str> {
-    let passphrases = read_secret_lines(input, 1)?;
-    let kit = read_bounded(owner_kit_path, OWNER_KIT_MAX_BYTES)
-        .map_err(|_| "owner-kit file is absent or invalid")?;
-    let issued = owner_kit::issue_installation(&kit, passphrases[0].as_slice())
-        .map_err(|_| "owner-kit authentication or issuance failed")?;
-    publish_issued_installation(output, &issued)
+    issue_installation_checked(owner_kit_path, None, output, input)
 }
 
 fn issue_installation_for_device(
@@ -1485,12 +1493,40 @@ fn issue_installation_for_device(
     output: &Path,
     input: &mut dyn Read,
 ) -> Result<(), &'static str> {
+    issue_installation_checked(owner_kit_path, Some(device_id), output, input)
+}
+
+fn issue_installation_checked(
+    owner_kit_path: &Path,
+    device_id: Option<[u8; 16]>,
+    output: &Path,
+    input: &mut dyn Read,
+) -> Result<(), &'static str> {
     let passphrases = read_secret_lines(input, 1)?;
+    let _authority = lock_owner_kit(owner_kit_path)?;
+    if fs::symlink_metadata(output).is_ok() {
+        return Err("installation credential directory already exists");
+    }
     let kit = read_bounded(owner_kit_path, OWNER_KIT_MAX_BYTES)
         .map_err(|_| "owner-kit file is absent or invalid")?;
-    let issued =
-        owner_kit::issue_installation_for_device(&kit, passphrases[0].as_slice(), device_id)
-            .map_err(|_| "owner-kit authentication, device selection, or issuance failed")?;
+    let issued = owner_kit::issue_checked(&kit, &passphrases[0], device_id, Some(owner_kit_path))
+        .map_err(|_| {
+        if device_id.is_some() {
+            "owner-kit authentication, device selection, or issuance failed"
+        } else {
+            "owner-kit authentication or issuance failed"
+        }
+    })?;
+    let registration = keyferry_gateway::retirement::HolderNotice::registration(
+        issued.installation_id,
+        &issued.desktop_client_certificate_der,
+    );
+    registration
+        .publish(
+            &owner_kit_path.with_file_name(keyferry_gateway::retirement::DIRECTORY),
+            issued.owner_id,
+        )
+        .map_err(|_| "could not publish holder registration")?;
     publish_issued_installation(output, &issued)
 }
 
@@ -1532,6 +1568,7 @@ fn grant_device_to_installation(
     input: &mut dyn Read,
 ) -> Result<(), &'static str> {
     let passphrases = read_secret_lines(input, 1)?;
+    let _authority = lock_owner_kit(owner_kit_path)?;
     let kit = read_bounded(owner_kit_path, OWNER_KIT_MAX_BYTES)
         .map_err(|_| "owner-kit file is absent or invalid")?;
     let existing = InstallationCredentialSet::load(existing_path)
@@ -1547,6 +1584,8 @@ fn grant_device_to_installation(
         passphrases[0].as_slice(),
         &existing,
         device_id,
+        owner_kit_path,
+        existing_path,
     )
     .map_err(|_| "owner-kit authentication, device grant, or installation match failed")?;
     if fs::symlink_metadata(output).is_ok() {
@@ -1651,7 +1690,8 @@ fn prepare_stick(
         let staged_kit = destination.join("owner-kit.staged.json");
         write_new_owner_only(&staged_kit, &original)?;
         let secret_line = Zeroizing::new([passphrases[0].as_slice(), b"\n"].concat());
-        let device = add_owner_device(&staged_kit, &mut secret_line.as_slice())?;
+        let device =
+            add_owner_device_from(&staged_kit, owner_kit_path, &mut secret_line.as_slice())?;
         remove_private_durable(&staged_kit.with_extension("update.lock"))?;
         // Record identity before touching the live owner kit; retain staged ciphertext
         // for reconciliation after interruption. Never recover by generating a UUID.
@@ -1675,6 +1715,7 @@ fn prepare_stick(
             &expanded,
             &mut secret_line.as_slice(),
         )?;
+        remove_private_durable(&staged_kit.with_extension("update.lock"))?;
         match format {
             StickPreparation::Bootstrap(network) => materialize_device_bootstrap(
                 &staged_kit,
@@ -2094,9 +2135,13 @@ fn default_gateway_credential_path() -> PathBuf {
     if let Some(path) = env::var_os("KEYFERRY_GATEWAY_CREDENTIAL") {
         return PathBuf::from(path);
     }
+    default_state_path("gateway.json")
+}
+
+fn default_state_path(name: &str) -> PathBuf {
     #[cfg(windows)]
     if let Some(root) = env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(root).join("keyferry").join("gateway.json");
+        return PathBuf::from(root).join("keyferry").join(name);
     }
     #[cfg(target_os = "macos")]
     if let Some(root) = env::var_os("HOME") {
@@ -2104,10 +2149,10 @@ fn default_gateway_credential_path() -> PathBuf {
             .join("Library")
             .join("Application Support")
             .join("keyferry")
-            .join("gateway.json");
+            .join(name);
     }
     if let Some(root) = env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(root).join("keyferry").join("gateway.json");
+        return PathBuf::from(root).join("keyferry").join(name);
     }
     env::var_os("HOME")
         .map(PathBuf::from)
@@ -2115,7 +2160,7 @@ fn default_gateway_credential_path() -> PathBuf {
         .join(".local")
         .join("state")
         .join("keyferry")
-        .join("gateway.json")
+        .join(name)
 }
 
 fn read_remote_bearer(path: &Path) -> Result<String, &'static str> {
@@ -4252,7 +4297,8 @@ mod tests {
                 identity.owner_ca_der(),
                 false
             )
-            .is_err());
+            .unwrap()
+            .is_empty());
             assert_eq!(
                 retire_owner_device(&fixture.kit, device, &mut ExpansionFixture::input()).unwrap(),
                 records[&device]
@@ -4302,6 +4348,83 @@ mod tests {
         }
 
         #[test]
+        fn restored_owner_kit_cannot_reissue_against_either_signed_store() {
+            use keyferry_gateway::retirement;
+            let fixture = ExpansionFixture::new();
+            let original_kit = fs::read(&fixture.kit).unwrap();
+            let device = keyferry_gateway::InstallationCredentials::load(&fixture.singleton)
+                .unwrap()
+                .device_id();
+            let record =
+                retire_owner_device(&fixture.kit, device, &mut ExpansionFixture::input()).unwrap();
+            fs::write(&fixture.kit, &original_kit).unwrap();
+            let shared = fixture.kit.with_file_name(retirement::DIRECTORY);
+            let local = retirement::local_directory(&fixture.kit);
+            fs::remove_dir_all(&local).unwrap();
+            let output = fixture.root.0.join("restored-issue");
+            assert!(issue_installation_for_device(
+                &fixture.kit,
+                device,
+                &output,
+                &mut ExpansionFixture::input()
+            )
+            .is_err());
+            assert!(!output.exists());
+            retirement::anchor(&local, &record).unwrap();
+            fs::remove_dir_all(&shared).unwrap();
+            assert!(issue_installation_for_device(
+                &fixture.kit,
+                device,
+                &output,
+                &mut ExpansionFixture::input()
+            )
+            .is_err());
+            assert!(!output.exists());
+            assert_eq!(
+                retire_owner_device(&fixture.kit, fixture.added, &mut ExpansionFixture::input())
+                    .unwrap()
+                    .sequence(),
+                2
+            );
+        }
+
+        #[test]
+        fn retiring_one_of_eight_frees_the_kit_slot_without_reissuing_its_uuid() {
+            let fixture = ExpansionFixture::new();
+            for _ in 3..keyferry_gateway::MAX_INSTALLATION_DEVICES {
+                add_owner_device(&fixture.kit, &mut ExpansionFixture::input()).unwrap();
+            }
+            let active = || {
+                owner_kit::device_ids(
+                    &fs::read(&fixture.kit).unwrap(),
+                    EXPANSION_PASSPHRASE.as_bytes(),
+                )
+                .unwrap()
+            };
+            assert_eq!(active().len(), 8);
+            assert!(add_owner_device(&fixture.kit, &mut ExpansionFixture::input()).is_err());
+            retire_owner_device(&fixture.kit, fixture.added, &mut ExpansionFixture::input())
+                .unwrap();
+            assert_eq!(active().len(), 7);
+            let replacement =
+                add_owner_device(&fixture.kit, &mut ExpansionFixture::input()).unwrap();
+            let active = active();
+            assert_eq!(active.len(), 8);
+            assert!(active.contains(&replacement));
+            assert!(!active.contains(&fixture.added));
+            assert!(owner_kit::add_device(
+                &fs::read(&fixture.kit).unwrap(),
+                EXPANSION_PASSPHRASE.as_bytes(),
+                fixture.added,
+                [0x71; 32],
+                [0x91; 16],
+                [0x92; 12],
+                None,
+            )
+            .is_err());
+        }
+
+        #[test]
         fn lost_selector_cannot_restore_the_legacy_singleton() {
             let fixture = ExpansionFixture::new();
             let root = &fixture.singleton;
@@ -4333,6 +4456,10 @@ mod tests {
             fs::remove_file(selector).unwrap();
             assert!(selected.is_dir());
             assert!(InstallationCredentialSet::load(root).is_err());
+            fs::write(root.join("device-id.bin"), retired).unwrap();
+            let restored = InstallationCredentialSet::load(root).unwrap();
+            assert!(restored.get(retired).is_none());
+            assert_eq!(restored.retired_devices(), &[retired]);
         }
 
         #[test]

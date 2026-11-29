@@ -1,8 +1,10 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use keyferry_gateway::{
     derive_device_link_secret, derive_route_proof_secret, device_gateway_name,
-    installation_gateway_name, installation_id_for_spki, DeviceGrantV1, InstallationCredentialSet,
-    InstallationDeviceV3, InstallationIdentity, InstallationManifestV3, MAX_INSTALLATION_DEVICES,
+    installation_gateway_name, installation_id_for_spki,
+    retirement::{self, Record},
+    DeviceGrantV1, InstallationCredentialSet, InstallationDeviceV3, InstallationIdentity,
+    InstallationManifestV3, MAX_INSTALLATION_DEVICES,
 };
 use rcgen::{
     date_time_ymd, BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
@@ -10,6 +12,7 @@ use rcgen::{
 };
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::Path};
 use x509_parser::parse_x509_certificate;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -26,7 +29,7 @@ const NONCE_BYTES: usize = 12;
 const OWNER_KIT_AAD: &[u8] = b"keyferry/owner-kit-envelope/v2";
 const OWNER_KIT_AAD_V3: &[u8] = b"keyferry/owner-kit-envelope/v3";
 const MAX_OWNER_DEVICES: usize = MAX_INSTALLATION_DEVICES;
-const MAX_OWNER_KIT_BYTES: usize = 16 * 1024;
+pub(super) const MAX_OWNER_KIT_BYTES: usize = 512 * 1024;
 const MAX_CERTIFICATE_BYTES: usize = 1024;
 const MAX_PASSPHRASE_BYTES: usize = 1024;
 
@@ -291,6 +294,7 @@ pub fn add_device(
     device_recovery_secret: [u8; 32],
     salt: [u8; SALT_BYTES],
     nonce: [u8; NONCE_BYTES],
+    retirement_source: Option<&Path>,
 ) -> Result<Vec<u8>, OwnerKitError> {
     if device_id.iter().all(|byte| *byte == 0)
         || device_recovery_secret.iter().all(|byte| *byte == 0)
@@ -300,11 +304,16 @@ pub fn add_device(
     let recovery = Zeroizing::new(device_recovery_secret);
     let (schema_version, plaintext) = decrypt_payload(owner_kit, passphrase)?;
     let mut authority = upgrade_authority(schema_version, &plaintext)?;
+    authority.import_retirements(retirement_source, None)?;
     if authority.devices.len() >= MAX_OWNER_DEVICES
         || authority
             .devices
             .iter()
             .any(|device| device.device_id_hex == hex(&device_id))
+        || authority
+            .retirements
+            .iter()
+            .any(|record| record.device_id() == device_id)
     {
         return Err(OwnerKitError::InvalidAuthority);
     }
@@ -358,15 +367,20 @@ pub(super) fn retire_device(
     device_id: [u8; 16],
     salt: [u8; SALT_BYTES],
     nonce: [u8; NONCE_BYTES],
-) -> Result<(Option<Vec<u8>>, keyferry_gateway::retirement::Record), OwnerKitError> {
+    path: &Path,
+) -> Result<(Vec<u8>, Record), OwnerKitError> {
     let (schema, plaintext) = decrypt_payload(kit, passphrase)?;
     let mut authority = upgrade_authority(schema, &plaintext)?;
+    authority.import_retirements(Some(path), None)?;
     if let Some(record) = authority
         .retirements
         .iter()
         .find(|record| record.device_id() == device_id)
     {
-        return Ok((None, record.clone()));
+        return Ok((
+            encrypt_plaintext_v3(&authority, passphrase, salt, nonce)?,
+            record.clone(),
+        ));
     }
     if !authority
         .devices
@@ -378,7 +392,9 @@ pub(super) fn retire_device(
     let sequence = authority
         .retirements
         .last()
-        .map_or(1, |record| record.sequence() + 1);
+        .map_or(0, Record::sequence)
+        .checked_add(1)
+        .ok_or(OwnerKitError::InvalidAuthority)?;
     let owner_id = parse_hex_array::<16>(&authority.owner_id_hex)?;
     let key = Zeroizing::new(parse_hex_vec(&authority.owner_ca_key_der_hex, 8192)?);
     let ca = parse_hex_vec(&authority.owner_ca_der_hex, MAX_CERTIFICATE_BYTES)?;
@@ -386,8 +402,102 @@ pub(super) fn retire_device(
         keyferry_gateway::retirement::Record::sign(&key, owner_id, &ca, device_id, sequence)
             .map_err(|_| OwnerKitError::CryptoFailed)?;
     authority.retirements.push(record.clone());
+    authority.remove_retired_devices();
     let updated = encrypt_plaintext_v3(&authority, passphrase, salt, nonce)?;
-    Ok((Some(updated), record))
+    Ok((updated, record))
+}
+
+impl OwnerKitPlaintextV3 {
+    fn import_retirements(
+        &mut self,
+        kit_path: Option<&Path>,
+        installation: Option<&Path>,
+    ) -> Result<(), OwnerKitError> {
+        let mut records = BTreeMap::new();
+        for record in self.retirements.drain(..) {
+            retirement::merge(&mut records, record);
+        }
+        let owner = parse_hex_array::<16>(&self.owner_id_hex)?;
+        let ca = parse_hex_vec(&self.owner_ca_der_hex, MAX_CERTIFICATE_BYTES)?;
+        for record in external_retirements(kit_path, installation, owner, &ca)?.into_values() {
+            retirement::merge(&mut records, record);
+        }
+        self.retirements = records.into_values().collect();
+        self.retirements
+            .sort_by_key(|record| (record.sequence(), record.device_id()));
+        self.remove_retired_devices();
+        Ok(())
+    }
+
+    fn remove_retired_devices(&mut self) {
+        self.devices.retain(|device| {
+            !self
+                .retirements
+                .iter()
+                .any(|record| device.device_id_hex == hex(&record.device_id()))
+        });
+    }
+}
+
+fn external_retirements(
+    kit_path: Option<&Path>,
+    installation: Option<&Path>,
+    owner: [u8; 16],
+    ca: &[u8],
+) -> Result<BTreeMap<[u8; 16], Record>, OwnerKitError> {
+    let mut records = BTreeMap::new();
+    if let Some(path) = kit_path {
+        for directory in [
+            path.with_file_name(retirement::DIRECTORY),
+            retirement::local_directory(path),
+        ] {
+            for record in retirement::read(&directory, owner, ca, true)
+                .map_err(|_| OwnerKitError::InvalidAuthority)?
+                .into_values()
+            {
+                retirement::merge(&mut records, record);
+            }
+        }
+    }
+    if let Some(installation) = installation {
+        for record in retirement::read_local(installation, owner, ca)
+            .map_err(|_| OwnerKitError::InvalidAuthority)?
+            .into_values()
+        {
+            retirement::merge(&mut records, record);
+        }
+    }
+    #[cfg(not(test))]
+    if kit_path.is_some() {
+        let local_installation = super::default_state_path("installation");
+        if installation != Some(local_installation.as_path()) {
+            for record in retirement::read_local(&local_installation, owner, ca)
+                .map_err(|_| OwnerKitError::InvalidAuthority)?
+                .into_values()
+            {
+                retirement::merge(&mut records, record);
+            }
+        }
+    }
+    Ok(records)
+}
+
+fn refuse_external_retirement(
+    authority: &SelectedOwnerAuthority,
+    kit_path: Option<&Path>,
+    installation: Option<&Path>,
+) -> Result<(), OwnerKitError> {
+    if external_retirements(
+        kit_path,
+        installation,
+        authority.owner_id,
+        &authority.owner_ca_der,
+    )?
+    .contains_key(&authority.device_id)
+    {
+        return Err(OwnerKitError::InvalidAuthority);
+    }
+    Ok(())
 }
 
 pub fn device_ids(owner_kit: &[u8], passphrase: &[u8]) -> Result<Vec<[u8; 16]>, OwnerKitError> {
@@ -400,9 +510,10 @@ pub fn device_ids(owner_kit: &[u8], passphrase: &[u8]) -> Result<Vec<[u8; 16]>, 
             Ok(vec![parse_hex_array::<16>(&authority.device_id_hex)?])
         }
         OWNER_KIT_SCHEMA_VERSION_V3 => {
-            let authority: OwnerKitPlaintextV3 =
+            let mut authority: OwnerKitPlaintextV3 =
                 serde_json::from_slice(&plaintext).map_err(|_| OwnerKitError::InvalidAuthority)?;
             validate_plaintext_authority_v3(&authority)?;
+            authority.remove_retired_devices();
             authority
                 .devices
                 .iter()
@@ -490,20 +601,22 @@ fn encrypt_serialized<T: Serialize>(
     Ok(output)
 }
 
-pub fn issue_installation(
+#[cfg(test)]
+fn issue_installation(
     owner_kit: &[u8],
     passphrase: &[u8],
 ) -> Result<IssuedInstallation, OwnerKitError> {
-    let authority = select_authority(owner_kit, passphrase, None)?;
-    issue_installation_for_authority(authority)
+    issue_checked(owner_kit, passphrase, None, None)
 }
 
-pub fn issue_installation_for_device(
+pub(super) fn issue_checked(
     owner_kit: &[u8],
     passphrase: &[u8],
-    device_id: [u8; 16],
+    device_id: Option<[u8; 16]>,
+    kit_path: Option<&Path>,
 ) -> Result<IssuedInstallation, OwnerKitError> {
-    let authority = select_authority(owner_kit, passphrase, Some(device_id))?;
+    let authority = select_authority(owner_kit, passphrase, device_id)?;
+    refuse_external_retirement(&authority, kit_path, None)?;
     issue_installation_for_authority(authority)
 }
 
@@ -604,6 +717,8 @@ pub fn expand_installation_with_device(
     passphrase: &[u8],
     credentials: &InstallationCredentialSet,
     new_device_id: [u8; 16],
+    kit_path: &Path,
+    installation: &Path,
 ) -> Result<ExpandedInstallationV3, OwnerKitError> {
     if credentials.retired_devices().contains(&new_device_id) {
         return Err(OwnerKitError::InvalidAuthority);
@@ -615,6 +730,7 @@ pub fn expand_installation_with_device(
     let (schema_version, plaintext) = decrypt_payload(owner_kit, passphrase)?;
     let new_authority =
         select_decrypted_authority(schema_version, &plaintext, Some(new_device_id))?;
+    refuse_external_retirement(&new_authority, Some(kit_path), Some(installation))?;
     if new_authority.owner_id != existing.owner_id()
         || new_authority.owner_ca_der != existing.owner_ca_der()
     {
@@ -1029,7 +1145,7 @@ fn validate_plaintext_authority_v3(authority: &OwnerKitPlaintextV3) -> Result<()
     let certificate = parse_hex_vec(&authority.owner_ca_der_hex, MAX_CERTIFICATE_BYTES)?;
     if authority.schema_version != OWNER_KIT_SCHEMA_VERSION_V3
         || owner_id.iter().all(|byte| *byte == 0)
-        || authority.devices.is_empty()
+        || (authority.devices.is_empty() && authority.retirements.is_empty())
         || authority.devices.len() > MAX_OWNER_DEVICES
     {
         return Err(OwnerKitError::InvalidAuthority);
@@ -1049,16 +1165,14 @@ fn validate_plaintext_authority_v3(authority: &OwnerKitPlaintextV3) -> Result<()
         previous = Some(device_id);
     }
     let mut retired = std::collections::BTreeSet::new();
-    for (index, record) in authority.retirements.iter().enumerate() {
-        if record.sequence() != index as u64 + 1
-            || !retired.insert(record.device_id())
-            || !authority
-                .devices
-                .iter()
-                .any(|device| device.device_id_hex == hex(&record.device_id()))
+    let mut previous = None;
+    for record in &authority.retirements {
+        let order = (record.sequence(), record.device_id());
+        if previous.is_some_and(|previous| previous >= order) || !retired.insert(record.device_id())
         {
             return Err(OwnerKitError::InvalidAuthority);
         }
+        previous = Some(order);
         record
             .verify(owner_id, &certificate)
             .map_err(|_| OwnerKitError::InvalidAuthority)?;
@@ -1284,7 +1398,7 @@ mod tests {
         .unwrap();
         let before = decrypt(&original, PASSPHRASE).unwrap();
         let changed = add_device(
-            &original, PASSPHRASE, [0x77; 16], [0x88; 32], [0x99; 16], [0xaa; 12],
+            &original, PASSPHRASE, [0x77; 16], [0x88; 32], [0x99; 16], [0xaa; 12], None,
         )
         .unwrap();
         let envelope: OwnerKitEnvelope = serde_json::from_slice(&changed).unwrap();
@@ -1322,7 +1436,7 @@ mod tests {
         )
         .unwrap();
         let changed = add_device(
-            &original, PASSPHRASE, [0x77; 16], [0x88; 32], [0x99; 16], [0xaa; 12],
+            &original, PASSPHRASE, [0x77; 16], [0x88; 32], [0x99; 16], [0xaa; 12], None,
         )
         .unwrap();
         assert_eq!(
@@ -1330,7 +1444,8 @@ mod tests {
             Some(OwnerKitError::AuthenticationFailed)
         );
         assert_eq!(
-            add_device(&changed, PASSPHRASE, [0x77; 16], [0xbb; 32], [0xcc; 16], [0xdd; 12],).err(),
+            add_device(&changed, PASSPHRASE, [0x77; 16], [0xbb; 32], [0xcc; 16], [0xdd; 12], None)
+                .err(),
             Some(OwnerKitError::InvalidAuthority)
         );
     }
@@ -1342,7 +1457,7 @@ mod tests {
         )
         .unwrap();
         let expanded = add_device(
-            &original, PASSPHRASE, [0x77; 16], [0x88; 32], [0x99; 16], [0xaa; 12],
+            &original, PASSPHRASE, [0x77; 16], [0x88; 32], [0x99; 16], [0xaa; 12], None,
         )
         .unwrap();
         let changed = change_passphrase(

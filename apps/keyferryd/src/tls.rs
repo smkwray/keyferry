@@ -345,6 +345,7 @@ pub struct InstallationTlsSecretStore {
 #[derive(Clone, Debug)]
 pub struct InstallationTlsSecretSet {
     stores: Vec<InstallationTlsSecretStore>,
+    identity: Arc<keyferry_gateway::InstallationIdentity>,
 }
 
 impl fmt::Debug for InstallationTlsSecretStore {
@@ -481,32 +482,37 @@ impl InstallationTlsSecretStore {
     }
 
     pub(crate) fn remote_tls_connector(&self) -> Result<TlsConnector, TlsTransportError> {
-        let mut provider = rustls::crypto::ring::default_provider();
-        provider.cipher_suites =
-            vec![rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256];
-        provider.kx_groups = vec![rustls::crypto::ring::kx_group::SECP256R1];
-        let mut roots = RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(self.owner_ca_der().to_vec()))
-            .map_err(|error| TlsTransportError::InvalidConfiguration(error.to_string()))?;
-        let identity = self
-            .desktop_client_identity()
-            .map_err(TlsTransportError::Io)?;
-        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&rustls::version::TLS12])
-            .map_err(|error| TlsTransportError::InvalidConfiguration(error.to_string()))?
-            .with_root_certificates(roots)
-            .with_client_auth_cert(
-                vec![CertificateDer::from(identity.certificate_der().to_vec())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                    identity.private_key_der().to_vec(),
-                )),
-            )
-            .map_err(|error| TlsTransportError::InvalidConfiguration(error.to_string()))?;
-        config.resumption = rustls::client::Resumption::disabled();
-        config.alpn_protocols.clear();
-        Ok(TlsConnector::from(Arc::new(config)))
+        owner_tls_connector(self.credentials.identity())
     }
+}
+
+pub(crate) fn owner_tls_connector(
+    identity: &keyferry_gateway::InstallationIdentity,
+) -> Result<TlsConnector, TlsTransportError> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites =
+        vec![rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256];
+    provider.kx_groups = vec![rustls::crypto::ring::kx_group::SECP256R1];
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(identity.owner_ca_der().to_vec()))
+        .map_err(|error| TlsTransportError::InvalidConfiguration(error.to_string()))?;
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .map_err(|error| TlsTransportError::InvalidConfiguration(error.to_string()))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from(
+                identity.desktop_client_certificate_der().to_vec(),
+            )],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                identity.installation_key_der().to_vec(),
+            )),
+        )
+        .map_err(|error| TlsTransportError::InvalidConfiguration(error.to_string()))?;
+    config.resumption = rustls::client::Resumption::disabled();
+    config.alpn_protocols.clear();
+    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 impl InstallationTlsSecretSet {
@@ -521,7 +527,14 @@ impl InstallationTlsSecretSet {
             .cloned()
             .map(InstallationTlsSecretStore::from_credentials)
             .collect::<io::Result<Vec<_>>>()?;
-        Ok(Self { stores })
+        Ok(Self {
+            stores,
+            identity: credentials.shared_identity(),
+        })
+    }
+
+    pub(crate) fn identity(&self) -> &keyferry_gateway::InstallationIdentity {
+        &self.identity
     }
 
     #[must_use]
@@ -6739,8 +6752,9 @@ pub(crate) mod tests {
         assert!(transport.is_ready());
         let source = root.join("shared");
         keyferry_gateway::retirement::publish(&source, &owner.retirement(device, 1)).unwrap();
-        crate::RetirementSync::new(&install, Some(source), credentials.identity())
+        crate::RetirementSync::new(&install, Some(source), credentials.shared_identity())
             .start(&daemon)
+            .await
             .unwrap();
         assert!(!transport.is_ready());
         assert!(transport.session_snapshot().is_none());

@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 keyferry-protocol = { path = "../keyferry-protocol" }
 ring = { version = "=0.17.14", default-features = false }
+rustls = { version = "=0.23.41", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "=1.0.228", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "=1.0.151", default-features = false, features = ["std"] }
 x509-parser = { version = "=0.18.1", default-features = false }
@@ -18,4 +19,3 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 rcgen = { version = "=0.14.8", default-features = false, features = ["crypto", "ring"] }
-rustls = { version = "=0.23.41", default-features = false, features = ["ring", "std", "tls12"] }

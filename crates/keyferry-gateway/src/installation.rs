@@ -38,6 +38,7 @@ pub struct InstallationCredentialSet {
 
 pub const INSTALLATION_MARKER: &str = "installation-v3.json";
 const LEGACY_DEVICE_ID: &str = "device-id.bin";
+const LOCAL_RETIREMENT_PREFIX: &str = ".local-retirement-";
 
 /// The stable installed directory selects one immutable credential generation.
 /// Older versions reject this marker instead of reopening the original grants.
@@ -178,7 +179,7 @@ impl InstallationCredentialSet {
     pub fn load(root: impl AsRef<Path>) -> io::Result<Self> {
         let root = root.as_ref();
         let marker = read_installation_marker(root)?;
-        match marker.as_deref() {
+        let mut selected = match marker.as_deref() {
             None => match legacy_selection(root)? {
                 Some(generation) => Self::load_generation(&generation),
                 None => Self::load_singleton(root),
@@ -187,7 +188,39 @@ impl InstallationCredentialSet {
                 Some(generation) => Self::load_generation(&generation),
                 None => load_v3(root, bytes),
             },
+        }?;
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(LOCAL_RETIREMENT_PREFIX))
+            else {
+                continue;
+            };
+            if let Ok(device) = parse_hex_array::<16>(id, "local retirement marker") {
+                if read_bounded_nosymlink(&entry.path(), 16).is_ok_and(|data| data == device) {
+                    selected.retired.push(device);
+                    continue;
+                }
+            }
+            eprintln!("invalid local retirement marker {name:?}");
         }
+        selected.retired.sort_unstable();
+        selected.retired.dedup();
+        selected
+            .credentials
+            .retain(|grant| selected.retired.binary_search(&grant.device_id()).is_err());
+        Ok(selected)
+    }
+
+    pub fn anchor_local_retirement(root: &Path, device: [u8; 16]) -> io::Result<()> {
+        let name = format!("{LOCAL_RETIREMENT_PREFIX}{}", hex(&device));
+        let marker = root.join(&name);
+        if read_bounded_nosymlink(&marker, 16).is_ok_and(|data| data == device) {
+            return Ok(());
+        }
+        super::retirement::publish_bytes(root, &name, &device, true)
     }
 
     fn load_generation(generation: &Path) -> io::Result<Self> {
@@ -225,6 +258,10 @@ impl InstallationCredentialSet {
 
     pub fn identity(&self) -> &InstallationIdentity {
         &self.identity
+    }
+
+    pub fn shared_identity(&self) -> Arc<InstallationIdentity> {
+        Arc::clone(&self.identity)
     }
 
     pub fn same_identity(&self, other: &Self) -> bool {
@@ -357,6 +394,10 @@ impl fmt::Debug for InstallationCredentials {
 }
 
 impl InstallationCredentials {
+    pub fn identity(&self) -> &InstallationIdentity {
+        &self.identity
+    }
+
     pub fn load(root: impl AsRef<Path>) -> io::Result<Self> {
         let root = root.as_ref();
         let mut set = InstallationCredentialSet::load(root)?;
