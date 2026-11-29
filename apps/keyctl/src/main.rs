@@ -3146,11 +3146,11 @@ mod tests {
     #[test]
     fn verifies_retirement_only_from_the_requested_daemon_device_status() {
         let device = uuid::Uuid::from_bytes([0x7b; 16]);
-        let status = serde_json::json!({"id": device, "link": "retired"});
+        let status = serde_json::json!({"id": device.to_string(), "link": "retired"});
         assert!(verify_retirement_status(&status.to_string(), device).is_ok());
         assert!(verify_retirement_status(&status.to_string(), uuid::Uuid::nil()).is_err());
         assert!(verify_retirement_status("{}", device).is_err());
-        let active = serde_json::json!({"id": device, "link": "authenticated"});
+        let active = serde_json::json!({"id": device.to_string(), "link": "authenticated"});
         assert!(verify_retirement_status(&active.to_string(), device).is_err());
         assert!(!needs_service(Some("verify-retirement")));
     }
