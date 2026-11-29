@@ -1,5 +1,7 @@
 #pragma once
 
+#define KEYFERRY_X4_PROVISIONING_STACK_BYTES 24576
+
 #include <array>
 #include <atomic>
 #include <cstddef>

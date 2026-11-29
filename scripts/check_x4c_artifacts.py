@@ -16,6 +16,12 @@ ROOT = Path(__file__).resolve().parents[1]
 GUARD = ROOT / "firmware/x4-classic/deny_sdk_flash.py"
 DEVICE_TARGET = runpy.run_path(str(GUARD))["DEVICE_TARGET"]
 REFUSAL = "X4 Classic SDK flash targets are disabled"
+SDK_PINS = {
+    "6.0.3": (next(line.removeprefix("commit = ") for line in
+                   (ROOT / "firmware/esp32s3/IDF_VERSION").read_text().splitlines()
+                   if line.startswith("commit = ")), b"v6.0.3\n"),
+    "5.5.5": ("b774170ff46c393eeb5e495ea37936038d3f4f4f", None),
+}
 
 
 def require(condition, message):
@@ -23,24 +29,51 @@ def require(condition, message):
         raise SystemExit(message)
 
 
-def idf_source_state(idf):
+def idf_source_state(idf, version):
+    commit, marker = SDK_PINS[version]
+    marker_present = check_sdk_tree(idf, commit, marker)
+    return {"idf_commit": commit,
+            "idf_dirty_sha256": hashlib.sha256(marker).hexdigest() if marker_present else None}
+
+
+def check_sdk_tree(idf, expected_commit, marker=None):
     def git(*args):
         return subprocess.check_output(["git", "--no-optional-locks", "-C", idf, *args])
 
-    commit = git("rev-parse", "HEAD").decode("ascii").strip()
+    if git("rev-parse", "--show-prefix").strip() or git("rev-parse", "HEAD").strip().decode() != expected_commit:
+        raise ValueError("ESP-IDF revision does not match the pin")
+    if any(entry[:1] != b"H" for entry in git("ls-files", "-v", "-z").split(b"\0")[:-1]):
+        raise ValueError("ESP-IDF index hides tracked files")
     status = git("status", "--porcelain=v1", "-z", "--untracked-files=all",
-                 "--no-renames", "--ignore-submodules=none")
-    digest = hashlib.sha256(status)
+                 "--no-renames", "--ignore-submodules=none", "--ignored=matching")
+    marker_present = False
     for entry in status.split(b"\0")[:-1]:
-        path = idf / os.fsdecode(entry[3:].rstrip(b"/"))
-        if path.is_symlink():
-            digest.update(hashlib.sha256(os.fsencode(os.readlink(path))).digest())
-        elif path.is_dir():
-            raise ValueError("ESP-IDF has a changed submodule or nested checkout")
-        elif path.is_file():
-            with path.open("rb") as source:
-                digest.update(hashlib.file_digest(source, "sha256").digest())
-    return {"idf_commit": commit, "idf_dirty_sha256": digest.hexdigest() if status else None}
+        kind, name = entry[:2], os.fsdecode(entry[3:])
+        path = idf / name
+        if kind == b"??" and name == "version.txt" and marker is not None:
+            if not path.is_symlink() and path.is_file() and path.read_bytes() == marker:
+                marker_present = True
+                continue
+        # The build uses a fresh PYTHONPYCACHEPREFIX, outside the SDK source.
+        if kind == b"!!" and path.parent.name == "__pycache__" and path.suffix == ".pyc" and not path.is_symlink():
+            continue
+        if kind == b" M" and not path.is_symlink() and path.is_file():
+            raw = git("diff", "--raw", "--no-ext-diff", "HEAD", "--", name)
+            if not raw and path.read_bytes() == git("show", f"HEAD:{name}"):
+                continue
+        # Submodule status is qualified against its pinned gitlink below.
+        if kind == b" M" and path.is_dir() and not path.is_symlink():
+            if git("ls-tree", "HEAD", "--", name).startswith(b"160000 commit "):
+                continue
+        raise ValueError(f"ESP-IDF has an unapproved source change: {name}")
+    for entry in git("ls-tree", "-rz", "HEAD").split(b"\0")[:-1]:
+        if entry.startswith(b"160000 commit "):
+            header, name = entry.split(b"\t", 1)
+            submodule = idf / os.fsdecode(name)
+            if submodule.is_symlink() or not (submodule / ".git").exists():
+                raise ValueError("ESP-IDF submodule is not initialized")
+            check_sdk_tree(submodule, header.split()[-1].decode())
+    return marker_present
 
 
 def ninja_guard(build):
@@ -204,13 +237,16 @@ def verify_builds(app, loader, reader, app_python, loader_python, nm, compiler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--idf-source", type=Path)
+    parser.add_argument("--idf-version", choices=SDK_PINS)
     for name in ("app-build", "loader-build", "reader-elf", "app-python", "loader-python"):
         parser.add_argument(f"--{name}", type=Path)
     parser.add_argument("--nm")
     parser.add_argument("--cc")
     args = parser.parse_args()
     if args.idf_source is not None:
-        print(json.dumps(idf_source_state(args.idf_source)))
+        if not args.idf_version:
+            parser.error("--idf-source requires --idf-version")
+        print(json.dumps(idf_source_state(args.idf_source, args.idf_version)))
     elif all((args.app_build, args.loader_build, args.reader_elf, args.app_python,
               args.loader_python, args.nm, args.cc)):
         verify_builds(args.app_build.resolve(), args.loader_build.resolve(), args.reader_elf.resolve(),

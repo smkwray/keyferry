@@ -62,6 +62,14 @@ class PackageBuildTest(unittest.TestCase):
                "-c", "commit.gpgsign=false"]
         for args in (["init"], ["add", "phy.c"], ["commit", "-m", "Fixture source"]):
             subprocess.run([*git, *args], check=True, capture_output=True)
+        revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        pins = mock.patch.dict(checker.SDK_PINS, {
+            "6.0.3": (revision, b"v6.0.3\n"), "5.5.5": (revision, None),
+        })
+        pins.start()
+        self.addCleanup(pins.stop)
+        self.loader_sdk = self.root / "loader-sdk"
+        shutil.copytree(self.sdk, self.loader_sdk)
         self.output = self.root / "package"
         self.output.mkdir()
         self.reader = self.root / "reader.elf"
@@ -74,14 +82,13 @@ class PackageBuildTest(unittest.TestCase):
         self.write_build_metadata()
 
     def write_build_metadata(self):
-        state = checker.idf_source_state(self.sdk)
-        for stage, version in (("app", "6.0.3"), ("loader", "5.5.5")):
+        for stage, version, sdk in (("app", "6.0.3", self.sdk), ("loader", "5.5.5", self.loader_sdk)):
+            state = checker.idf_source_state(sdk, version)
             (self.root / stage / "project_description.json").write_text(
-                json.dumps({"idf_path": str(self.sdk)}), encoding="utf-8")
+                json.dumps({"idf_path": str(sdk)}), encoding="utf-8")
             (self.root / f"{stage}-tools.json").write_text(json.dumps({
                 **state, "esp_idf": version, "compiler": "compiler", "python": "python", "nm": "nm",
             }), encoding="utf-8")
-        return state
 
     def assemble(self):
         with mock.patch("sys.argv", ["x4c_package", str(self.root), str(self.output), "0" * 40,
@@ -107,27 +114,36 @@ class PackageBuildTest(unittest.TestCase):
                 self.assemble()
         self.assertEqual(list(self.output.iterdir()), [])
 
-    def test_dirty_sdk_is_recorded_and_source_changes_abort_publication(self):
-        pristine = checker.idf_source_state(self.sdk)
-        self.assertIsNone(pristine["idf_dirty_sha256"])
+    def test_only_pinned_sdk_and_exact_marker_qualify(self):
+        pristine = checker.idf_source_state(self.sdk, "6.0.3")
         self.phy.write_bytes(b"modified source\n")
-        (self.sdk / "version.txt").write_bytes(b"v6.0.3\n")
-        dirty = self.write_build_metadata()
-        self.assertEqual(dirty["idf_commit"], pristine["idf_commit"])
-        self.assertRegex(dirty["idf_dirty_sha256"], r"^[0-9a-f]{64}$")
-
-        self.phy.write_bytes(b"different source\n")
         with mock.patch.object(package, "verify_builds") as verify:
-            with self.assertRaisesRegex(ValueError, "ESP-IDF source changed after the app build"):
+            with self.assertRaisesRegex(ValueError, "unapproved source change"):
                 self.assemble()
             verify.assert_not_called()
         self.assertEqual(list(self.output.iterdir()), [])
 
-        self.phy.write_bytes(b"modified source\n")
+        self.phy.write_bytes(b"original source\n")
+        marker = self.sdk / "version.txt"
+        marker.write_bytes(b"v6.0.3\r\n")
+        with self.assertRaisesRegex(ValueError, "unapproved source change"):
+            self.write_build_metadata()
+        marker.write_bytes(b"v6.0.3\n")
+        with self.assertRaisesRegex(ValueError, "source changed after the app build"):
+            self.assemble()
+        self.write_build_metadata()
         with mock.patch.object(package, "verify_builds") as verify:
             self.assemble()
             verify.assert_called_once()
         manifest, _ = package.read_package(self.output)
         provenance = manifest["artifacts"]["app"]["toolchain"]
-        self.assertEqual(provenance["idf_dirty_sha256"], dirty["idf_dirty_sha256"])
+        self.assertEqual(provenance["idf_commit"], pristine["idf_commit"])
+        self.assertEqual(provenance["idf_dirty_sha256"], package.sha256(b"v6.0.3\n"))
         self.assertNotIn("python", provenance)
+        for key in ("idf_commit", "idf_dirty_sha256"):
+            with self.subTest(key=key):
+                original, provenance[key] = provenance[key], "0" * 64
+                (self.output / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unexpected app manifest entry"):
+                    package.read_package(self.output)
+                provenance[key] = original

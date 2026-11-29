@@ -1094,39 +1094,49 @@ fn load_migration_journal(
 }
 
 fn verify_journaled_policy(material: &RoamingMaterial) -> Result<(), &'static str> {
-    let payload = material.payload.as_ref();
-    let mut canonical = Vec::with_capacity(POLICY_HASH_DOMAIN.len() + payload.len() - 64);
+    verify_serialized_policy(&material.payload, &material.recovery_secret).map_err(|_| {
+        "durable migration journal policy authentication is invalid; no migration request was sent"
+    })
+}
+
+pub(super) fn verify_serialized_policy(
+    payload: &[u8; ROAMING_POLICY_PAYLOAD_LEN],
+    recovery_secret: &[u8; 32],
+) -> Result<(), &'static str> {
+    let mut canonical = Zeroizing::new(Vec::with_capacity(
+        POLICY_HASH_DOMAIN.len() + payload.len() - 64,
+    ));
     canonical.extend_from_slice(POLICY_HASH_DOMAIN);
     canonical.extend_from_slice(&payload[..POLICY_HASH_OFFSET]);
     canonical.extend_from_slice(&payload[POLICY_HASH_OFFSET + 32..POLICY_AUTH_TAG_OFFSET]);
     canonical.extend_from_slice(&payload[POLICY_AUTH_TAG_OFFSET + 32..]);
-    let calculated_hash: [u8; 32] = Sha256::digest(&canonical).into();
+    let calculated_hash: [u8; 32] = Sha256::digest(canonical.as_slice()).into();
     let mut policy_hash = [0_u8; 32];
     policy_hash.copy_from_slice(&payload[POLICY_HASH_OFFSET..POLICY_HASH_OFFSET + 32]);
     if calculated_hash != policy_hash {
-        return Err("durable migration journal policy payload hash is invalid; no migration request was sent");
+        return Err("serialized roaming policy hash is invalid");
     }
     let mut owner_id = [0_u8; 16];
     owner_id.copy_from_slice(&payload[16..32]);
-    let auth_secret = derive_policy_auth_secret(
-        &material.recovery_secret,
-        &owner_id,
-        &material.device_id,
-        u64::from_be_bytes(
-            payload[POLICY_EPOCH_OFFSET..POLICY_EPOCH_OFFSET + 8]
-                .try_into()
-                .unwrap(),
-        ),
-    )
-    .map_err(|_| "durable migration journal authority is invalid; no migration request was sent")?;
+    let auth_secret = Zeroizing::new(
+        derive_policy_auth_secret(
+            recovery_secret,
+            &owner_id,
+            payload[..16].try_into().unwrap(),
+            u64::from_be_bytes(
+                payload[POLICY_EPOCH_OFFSET..POLICY_EPOCH_OFFSET + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
+        )
+        .map_err(|_| "serialized roaming policy authority is invalid")?,
+    );
     verify_roaming_policy_auth_tag(
         &auth_secret,
         &policy_hash,
         &payload[POLICY_AUTH_TAG_OFFSET..POLICY_AUTH_TAG_OFFSET + 32],
     )
-    .map_err(|_| {
-        "durable migration journal authentication is invalid; no migration request was sent"
-    })
+    .map_err(|_| "serialized roaming policy authentication is invalid")
 }
 
 fn parse_hex_vec_exact(

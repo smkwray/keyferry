@@ -613,6 +613,7 @@ def run_cpp_check(compiler: str, *, only=None, inspect_executable=None) -> None:
 
 def run_x4c_check(compiler: str | None, *, require_sdk: bool = False, provisioning: bool = False) -> None:
     tests = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_x4c*.py"]
+    run([sys.executable, "-m", "unittest", "tests.test_package_controller_release"])
     if not compiler:
         print("SKIP: no compiler found for the X4 Classic boot selector")
         run(tests)

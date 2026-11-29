@@ -18,7 +18,7 @@ from operator import xor
 from zlib import crc32
 
 from scripts.check_x4c_partitions import FLASH_SIZE, REFERENCE, SECTOR_SIZE, TABLE_SIZE, check, encode
-from scripts.x4c_package import assemble, read_package, sha256
+from scripts.x4c_package import SDK_PINS, assemble, read_package, sha256
 from scripts.x4c_plan import (
     BOARD_ID, CARVED_END, CARVED_START, CLEAR_FUSES, PARTS, PRIVATE_PARTS, STOCK_TABLE, TABLE_OFFSET,
     Write, check_provisioning_metadata, create_private_directory, install_plan, load_provisioning, parse_metadata,
@@ -222,7 +222,9 @@ class PackageTest(unittest.TestCase):
                 "app/keyferry_hil_endpoint.bin": APP, "loader/bootloader/bootloader.bin": LOADER,
                 "app/partition_table/partition-table.bin": TABLE,
                 "loader/partition_table/partition-table.bin": TABLE,
-                "app-tools.json": b'{"esp_idf":"6.0.3"}', "loader-tools.json": b'{"esp_idf":"5.5.5"}',
+                **{f"{stage}-tools.json": json.dumps({"esp_idf": version,
+                   "idf_commit": SDK_PINS[version][0], "idf_dirty_sha256": None}).encode()
+                   for stage, version in (("app", "6.0.3"), ("loader", "5.5.5"))},
             }.items():
                 path = scratch / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -319,7 +321,11 @@ class PackageTest(unittest.TestCase):
                 load_provisioning(pending, receipt_sha256, root, pairing=pairing)
             slot.write_bytes(original)
 
-            operations = install_plan(BLOBS, images)
+            blobs = BLOBS
+            if package_path := os.environ.get("KEYFERRY_X4C_PROVISIONING_PACKAGE"):
+                _, blobs = read_package(Path(package_path))
+                self.assertEqual(blobs["app"][48:80].split(b"\0")[0], b"0.0.0-probe.x4-provision")
+            operations = install_plan(blobs, images)
             self.assertEqual({op.name for op in operations} - {"keyferry", "loader", "table"}, set(PRIVATE_PARTS))
             for op in operations:
                 if op.name in PRIVATE_PARTS:
@@ -348,7 +354,25 @@ class PackageTest(unittest.TestCase):
                 wrong_anchor[96] ^= 1
                 wrong_anchor[-4:] = crc32(wrong_anchor[:-4]).to_bytes(4, "big")
                 with self.assertRaisesRegex(ValueError, "does not match"):
-                    storage_grant_digest(pairing, existing, bytes(wrong_anchor))
+                    storage_grant_digest(pairing, existing, bytes(wrong_anchor), original)
+            with self.subTest(regression="staged_policy_authentication"):
+                wrong_tag = bytearray(original)
+                wrong_tag[28 + 152] ^= 1
+                end = 28 + int.from_bytes(wrong_tag[16:20], "big")
+                wrong_tag[20:24] = crc32(wrong_tag[:20] + wrong_tag[24:end]).to_bytes(4, "big")
+                other_slot = pending / "kf_cfg_b.bin"
+                for path in (slot, other_slot):
+                    path.write_bytes(wrong_tag)
+                manifest_path = pending / "provisioning.json"
+                manifest_bytes = manifest_path.read_bytes()
+                manifest_path.write_bytes(manifest_bytes.replace(sha256(original).encode(), sha256(wrong_tag).encode()))
+                try:
+                    with self.assertRaisesRegex(ValueError, "authenticated staged X4 storage"):
+                        load_provisioning(pending, receipt_sha256, root, pairing=pairing)
+                finally:
+                    manifest_path.write_bytes(manifest_bytes)
+                    for path in (slot, other_slot):
+                        path.write_bytes(original)
             command = [pairing, "revoke-device-from-installation", "--device", x4,
                        "--installation", existing, "--output", revoked]
             subprocess.run(command, capture_output=True, check=True)

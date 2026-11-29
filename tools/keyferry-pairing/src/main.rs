@@ -364,30 +364,11 @@ fn run(
         {
             let bootstrap = load_private_header_authority(Path::new(&args[2]))?;
             let installation_root = Path::new(&args[4]);
-            let installation = InstallationCredentialSet::load(installation_root)
-                .map_err(|_| "installation credential directory is invalid")?;
-            let credential = installation
-                .get(bootstrap.device_id)
-                .ok_or("installation has no grant for the bootstrap device")?;
-            let manifest: InstallationManifestV3 =
-                read_json_private(&installation_root.join("installation-v3.json"))?;
-            let device_id_hex = hex(&bootstrap.device_id);
-            let epoch = manifest
-                .devices
-                .iter()
-                .find(|device| device.device_id_hex == device_id_hex)
-                .map(|device| device.authority_epoch)
-                .ok_or("installation manifest has no bootstrap device")?;
             let wifi: WifiConfig =
                 read_json_private(&Path::new(&args[6]).join(WIFI_CONFIG))?;
             validate_wifi(&wifi)?;
-            let authority = owner_kit::DeviceOwnerAuthority {
-                owner_id: credential.owner_id(),
-                device_id: bootstrap.device_id,
-                owner_ca_der: credential.owner_ca_der().to_vec(),
-                device_recovery_secret: *bootstrap.recovery_secret,
-                authority_epoch: epoch,
-            };
+            let authority = bootstrap_owner_authority(installation_root, bootstrap.device_id,
+                                                      &bootstrap.recovery_secret)?;
             provisioning_host::migrate_roaming_from_private_authority(
                 Path::new(&args[8]),
                 &authority,
@@ -578,19 +559,45 @@ fn validate_installation_directory(input: &Path) -> Result<(), &'static str> {
         .map_err(|_| "installation credential directory is invalid")
 }
 
+fn bootstrap_owner_authority(
+    installation: &Path,
+    device_id: [u8; 16],
+    recovery_secret: &[u8; 32],
+) -> Result<owner_kit::DeviceOwnerAuthority, &'static str> {
+    let installation = installation_update::load(installation)?;
+    let grant = installation
+        .get(device_id)
+        .ok_or("installation has no grant for the bootstrap device")?;
+    let epoch = grant
+        .authority_epoch()
+        .ok_or("installation must have a signed grant for the bootstrap device")?;
+    Ok(owner_kit::DeviceOwnerAuthority {
+        owner_id: grant.owner_id(),
+        device_id,
+        owner_ca_der: grant.owner_ca_der().to_vec(),
+        device_recovery_secret: *recovery_secret,
+        authority_epoch: epoch,
+    })
+}
+
 fn validate_x4_storage_grant(
     installation: &Path,
     input: &mut dyn Read,
 ) -> Result<[u8; 32], &'static str> {
-    use keyferry_gateway::{derive_device_link_secret, derive_route_proof_secret};
+    use keyferry_gateway::{
+        derive_device_link_secret, derive_route_proof_secret, ROAMING_POLICY_PAYLOAD_LEN,
+    };
 
-    let mut anchor = Zeroizing::new(Vec::new());
+    let mut storage = Zeroizing::new(Vec::new());
     input
-        .take(181)
-        .read_to_end(&mut anchor)
-        .map_err(|_| "could not read recovery anchor")?;
-    if anchor.len() != 180
-        || &anchor[..16] != b"KFR2\0\x01\0\xb4\x02\0\0\0\0\0\0\0"
+        .take((180 + ROAMING_POLICY_PAYLOAD_LEN + 1) as u64)
+        .read_to_end(&mut storage)
+        .map_err(|_| "could not read prepared storage")?;
+    if storage.len() != 180 + ROAMING_POLICY_PAYLOAD_LEN {
+        return Err("invalid prepared storage length");
+    }
+    let (anchor, policy) = storage.split_at(180);
+    if &anchor[..16] != b"KFR2\0\x01\0\xb4\x02\0\0\0\0\0\0\0"
         || crc32fast::hash(&anchor[..176]).to_be_bytes() != anchor[176..]
     {
         return Err("invalid recovery anchor");
@@ -599,6 +606,13 @@ fn validate_x4_storage_grant(
     let owner = anchor[48..64].try_into().expect("owner ID size");
     let epoch = u64::from_be_bytes(anchor[16..24].try_into().expect("epoch size"));
     let secret = anchor[96..128].try_into().expect("recovery secret size");
+    if policy[..64] != anchor[32..96]
+        || policy[64..80] != anchor[16..32]
+        || policy[88..120] != anchor[128..160]
+    {
+        return Err("staged policy does not match the recovery anchor");
+    }
+    provisioning_host::verify_serialized_policy(policy.try_into().expect("policy length"), secret)?;
     let credentials = installation_update::load(installation)?;
     let grant = credentials
         .get(device)
@@ -606,8 +620,7 @@ fn validate_x4_storage_grant(
     let grant_bytes = grant
         .device_grant_json()
         .ok_or("staged device grant must be signed")?;
-    let signed: keyferry_gateway::DeviceGrantV1 =
-        serde_json::from_slice(grant_bytes).map_err(|_| "staged device grant must be signed")?;
+    let ca_length = usize::from(u16::from_be_bytes(policy[184..186].try_into().unwrap()));
     let link = Zeroizing::new(
         derive_device_link_secret(
             secret,
@@ -623,8 +636,9 @@ fn validate_x4_storage_grant(
             .map_err(|_| "invalid staged device authority")?,
     );
     if grant.owner_id() != owner
-        || signed.authority_epoch != epoch
+        || grant.authority_epoch() != Some(epoch)
         || Sha256::digest(grant.owner_ca_der()).as_slice() != &anchor[64..96]
+        || policy.get(192..192 + ca_length) != Some(grant.owner_ca_der())
         || *link != grant.device_link_secret()
         || *route != grant.route_proof_secret()
     {
@@ -4192,6 +4206,57 @@ mod tests {
 
     mod installation_update_regressions {
         use super::*;
+
+        #[test]
+        fn bootstrap_uses_the_surviving_grant_in_selected_generation() {
+            let fixture = ExpansionFixture::new();
+            let grants = InstallationCredentialSet::load(&fixture.existing).unwrap();
+            let ids: Vec<_> = grants.iter().map(|grant| grant.device_id()).collect();
+            installation_update::publish(&fixture.existing, None, Some(ids[0]), |_| Ok(()))
+                .unwrap();
+            let authority =
+                bootstrap_owner_authority(&fixture.existing, ids[1], &[0xa1; 32]).unwrap();
+            assert_eq!(authority.device_id, ids[1]);
+            assert_eq!(
+                Some(authority.authority_epoch),
+                grants.get(ids[1]).unwrap().authority_epoch()
+            );
+            assert!(bootstrap_owner_authority(&fixture.existing, ids[0], &[0xa1; 32]).is_err());
+        }
+
+        #[test]
+        fn lost_selector_cannot_restore_the_legacy_singleton() {
+            let fixture = ExpansionFixture::new();
+            let root = &fixture.singleton;
+            let retired = keyferry_gateway::InstallationCredentials::load(root)
+                .unwrap()
+                .device_id();
+            assert_eq!(
+                installation_update::publish(root, None, Some(retired), |_| Err("interrupted")),
+                Err("interrupted")
+            );
+            assert!(InstallationCredentialSet::load(root)
+                .unwrap()
+                .get(retired)
+                .is_some());
+            installation_update::publish(root, None, Some(retired), |_| Ok(())).unwrap();
+            let selected = InstallationCredentialSet::generation_directory(root).unwrap();
+            assert_eq!(
+                InstallationCredentialSet::load(root)
+                    .unwrap()
+                    .retired_devices(),
+                &[retired]
+            );
+            let marker = root.join(keyferry_gateway::INSTALLATION_MARKER);
+            let selector = if marker.exists() {
+                marker
+            } else {
+                root.join("device-id.bin")
+            };
+            fs::remove_file(selector).unwrap();
+            assert!(selected.is_dir());
+            assert!(InstallationCredentialSet::load(root).is_err());
+        }
 
         #[test]
         fn retired_device_cannot_return_via_ordinary_upgrade() {

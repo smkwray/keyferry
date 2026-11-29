@@ -7,7 +7,7 @@ import re
 import shutil
 from pathlib import Path
 
-from .check_x4c_artifacts import idf_source_state, verify_builds
+from .check_x4c_artifacts import SDK_PINS, idf_source_state, verify_builds
 from .check_x4c_partitions import TABLE, TABLE_SIZE, check, read_csv
 
 SCHEMA = "keyferry.x4c-package.v1"
@@ -18,6 +18,7 @@ ARTIFACTS = {
 }
 APP = next(row for row in read_csv(TABLE) if row[0] == "keyferry")
 LOCATIONS = {"app": (APP[3], APP[4]), "loader": (0, 0x8000), "table": (0x8000, TABLE_SIZE)}
+STAGE_VERSION = {stage: version for _, _, stage, version in ARTIFACTS.values()}
 
 
 def sha256(data):
@@ -52,9 +53,13 @@ def read_package(directory):
     blobs = {}
     for role, (name, _, _, version) in ARTIFACTS.items():
         entry = manifest["artifacts"][role]
+        tools = entry["toolchain"]
+        pin, marker = SDK_PINS[version]
+        fingerprints = {None, sha256(marker)} if marker is not None else {None}
         if (entry["path"] != name or entry["offset"] != LOCATIONS[role][0]
                 or entry["producer_commit"] != manifest["producer_commit"]
-                or entry["toolchain"]["esp_idf"] != version):
+                or tools["esp_idf"] != version or tools.get("idf_commit") != pin
+                or "idf_dirty_sha256" not in tools or tools["idf_dirty_sha256"] not in fingerprints):
             raise ValueError(f"unexpected {role} manifest entry")
         blob = (directory / name).read_bytes()
         if len(blob) != entry["size_bytes"] or sha256(blob) != entry["sha256"]:
@@ -92,7 +97,9 @@ def verify_package_build(scratch, reader):
     def check_sdk(build):
         tools = json.loads((scratch / f"{build.name}-tools.json").read_text(encoding="utf-8"))
         project = json.loads((build / "project_description.json").read_text(encoding="utf-8"))
-        if any(tools[key] != value for key, value in idf_source_state(Path(project["idf_path"])).items()):
+        version = STAGE_VERSION[build.name]
+        state = idf_source_state(Path(project["idf_path"]), version)
+        if tools.get("esp_idf") != version or any(tools.get(key) != value for key, value in state.items()):
             raise ValueError(f"ESP-IDF source changed after the {build.name} build")
         return tools
 

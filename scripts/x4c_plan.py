@@ -278,14 +278,15 @@ def check_provisioning_storage(images, receipt_sha256, device):
     return anchor
 
 
-def storage_grant_digest(pairing, installation, anchor):
+def storage_grant_digest(pairing, installation, anchor, slot):
+    end = 28 + int.from_bytes(slot[16:20], "big")
     result = subprocess.run(
         [str(pairing.resolve()), "validate-x4-storage-grant", "--installation", str(installation)],
-        input=anchor, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30,
+        input=anchor + slot[28:end], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30,
     )
     digest = result.stdout.strip()
     if result.returncode or not re.fullmatch(rb"[0-9a-f]{64}", digest):
-        raise ValueError("controller grant is missing or does not match the staged X4 storage")
+        raise ValueError("controller grant is missing or does not match authenticated staged X4 storage")
     return digest.decode("ascii")
 
 
@@ -324,7 +325,7 @@ def prepare_provisioning(receipt_path, output, pairing, idf_python, root):
     write_private_file(output / "kf_nvs.bin", nvs)
     images = {name: read_limited(output / f"{name}.bin", PARTS[name][1]) for name in PRIVATE_PARTS}
     anchor = check_provisioning_storage(images, receipt_sha256, device)
-    grant = storage_grant_digest(pairing, staged / "installation", anchor)
+    grant = storage_grant_digest(pairing, staged / "installation", anchor, images["kf_cfg_a"])
     for name in ("anchor.bin", "roaming-slot.bin", "nvs.csv", "prepared.json", "kf_nvs.bin"):
         (staged / name).unlink()
     # The completed binding is always written last and contains metadata only.
@@ -348,7 +349,7 @@ def load_provisioning(directory, receipt_sha256, root, *, pairing):
     if expected != {name: sha256(data) for name, data in images.items()}:
         raise ValueError("X4 provisioning image digest mismatch")
     anchor = check_provisioning_storage(images, receipt_sha256, device)
-    if expected_grant != storage_grant_digest(pairing, directory / "prepare/installation", anchor):
+    if expected_grant != storage_grant_digest(pairing, directory / "prepare/installation", anchor, images["kf_cfg_a"]):
         raise ValueError("controller grant does not match the staged X4 preparation")
     return images
 

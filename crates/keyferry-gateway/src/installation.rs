@@ -25,6 +25,7 @@ const MAX_GRANT_BYTES: usize = 8 * 1024;
 pub const MAX_INSTALLATION_DEVICES: usize = 8;
 const INSTALLATION_SCHEMA_V3: u8 = 3;
 const INSTALLATION_SELECTOR_SCHEMA: u8 = 4;
+const INSTALLATION_SELECTOR_SCHEMA_V5: u8 = 5;
 const DEVICE_GRANT_SCHEMA_V1: u8 = 1;
 const DEVICE_GRANT_DOMAIN: &str = "keyferry-device-installation-grant-v1";
 
@@ -36,6 +37,7 @@ pub struct InstallationCredentialSet {
 }
 
 pub const INSTALLATION_MARKER: &str = "installation-v3.json";
+const LEGACY_DEVICE_ID: &str = "device-id.bin";
 
 /// The stable installed directory selects one immutable credential generation.
 /// Older versions reject this marker instead of reopening the original grants.
@@ -49,13 +51,28 @@ pub struct InstallationSelection {
 impl InstallationSelection {
     pub fn new(generation: [u8; 16]) -> Self {
         Self {
-            schema_version: INSTALLATION_SELECTOR_SCHEMA,
+            schema_version: INSTALLATION_SELECTOR_SCHEMA_V5,
             generation: hex(&generation),
         }
     }
 
     pub fn directory(&self, root: &Path) -> PathBuf {
-        root.join(format!(".generation-{}", self.generation))
+        let prefix = if self.schema_version == INSTALLATION_SELECTOR_SCHEMA {
+            ".generation-"
+        } else {
+            ".credentials-"
+        };
+        root.join(format!("{prefix}{}", self.generation))
+    }
+
+    /// A legacy installation activates a generation by replacing a file that its
+    /// old reader requires. Losing the selection cannot restore that credential.
+    pub fn marker_for(root: &Path) -> io::Result<PathBuf> {
+        Ok(if read_installation_marker(root)?.is_some() {
+            root.join(INSTALLATION_MARKER)
+        } else {
+            root.join(LEGACY_DEVICE_ID)
+        })
     }
 }
 
@@ -162,18 +179,23 @@ impl InstallationCredentialSet {
         let root = root.as_ref();
         let marker = read_installation_marker(root)?;
         match marker.as_deref() {
-            None => Self::load_singleton(root),
+            None => match legacy_selection(root)? {
+                Some(generation) => Self::load_generation(&generation),
+                None => Self::load_singleton(root),
+            },
             Some(bytes) => match selected_generation(root, bytes)? {
-                Some(generation) => {
-                    let bytes = read_bounded_nosymlink(
-                        &generation.join(INSTALLATION_MARKER),
-                        MAX_INSTALLATION_MANIFEST_BYTES,
-                    )?;
-                    load_v3(&generation, &bytes)
-                }
+                Some(generation) => Self::load_generation(&generation),
                 None => load_v3(root, bytes),
             },
         }
+    }
+
+    fn load_generation(generation: &Path) -> io::Result<Self> {
+        let bytes = read_bounded_nosymlink(
+            &generation.join(INSTALLATION_MARKER),
+            MAX_INSTALLATION_MANIFEST_BYTES,
+        )?;
+        load_v3(generation, &bytes)
     }
 
     fn load_singleton(root: &Path) -> io::Result<Self> {
@@ -191,6 +213,8 @@ impl InstallationCredentialSet {
             if let Some(generation) = selected_generation(root, &bytes)? {
                 return Ok(generation);
             }
+        } else if let Some(generation) = legacy_selection(root)? {
+            return Ok(generation);
         }
         Ok(root.to_owned())
     }
@@ -230,6 +254,30 @@ impl InstallationCredentialSet {
     }
 }
 
+fn legacy_selection(root: &Path) -> io::Result<Option<PathBuf>> {
+    let bytes = read_bounded_nosymlink(
+        &root.join(LEGACY_DEVICE_ID),
+        MAX_INSTALLATION_MANIFEST_BYTES,
+    )?;
+    if bytes.len() != 16 {
+        return selected_generation(root, &bytes)?
+            .map(Some)
+            .ok_or_else(|| invalid_error("legacy generation selector is invalid"));
+    }
+    // Earlier publishers left the old grant in place. Its presence cannot
+    // distinguish an interrupted update from a lost selector for a retirement.
+    for entry in fs::read_dir(root)? {
+        if entry?
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".generation-")
+        {
+            return invalid("installation generation selector is missing");
+        }
+    }
+    Ok(None)
+}
+
 fn read_installation_marker(root: &Path) -> io::Result<Option<Vec<u8>>> {
     require_real_directory(root)?;
     let path = root.join(INSTALLATION_MARKER);
@@ -243,7 +291,10 @@ fn read_installation_marker(root: &Path) -> io::Result<Option<Vec<u8>>> {
 fn selected_generation(root: &Path, bytes: &[u8]) -> io::Result<Option<PathBuf>> {
     let version: InstallationManifestVersion = serde_json::from_slice(bytes)
         .map_err(|_| invalid_error("installation activation marker is invalid"))?;
-    if version.schema_version != INSTALLATION_SELECTOR_SCHEMA {
+    if !matches!(
+        version.schema_version,
+        INSTALLATION_SELECTOR_SCHEMA | INSTALLATION_SELECTOR_SCHEMA_V5
+    ) {
         return Ok(None);
     }
     let selection: InstallationSelection = serde_json::from_slice(bytes)
@@ -283,6 +334,7 @@ impl fmt::Debug for InstallationIdentity {
 pub struct InstallationCredentials {
     identity: Arc<InstallationIdentity>,
     device_id: [u8; 16],
+    authority_epoch: Option<u64>,
     device_server_certificate_der: Vec<u8>,
     device_link_secret: [u8; 32],
     route_proof_secret: [u8; 32],
@@ -372,6 +424,7 @@ impl InstallationCredentials {
                     .map_err(|_| invalid_error("installation identity is invalid"))?,
             }),
             device_id,
+            authority_epoch: None,
             device_server_certificate_der,
             device_link_secret,
             route_proof_secret,
@@ -386,6 +439,9 @@ impl InstallationCredentials {
     }
     pub fn device_id(&self) -> [u8; 16] {
         self.device_id
+    }
+    pub fn authority_epoch(&self) -> Option<u64> {
+        self.authority_epoch
     }
     pub fn installation_id(&self) -> [u8; 16] {
         self.identity.installation_id()
@@ -580,6 +636,7 @@ fn load_v3(root: &Path, marker_bytes: &[u8]) -> io::Result<InstallationCredentia
         credentials.push(InstallationCredentials {
             identity: Arc::clone(&identity),
             device_id,
+            authority_epoch: Some(entry.authority_epoch),
             device_server_certificate_der,
             device_link_secret,
             route_proof_secret,

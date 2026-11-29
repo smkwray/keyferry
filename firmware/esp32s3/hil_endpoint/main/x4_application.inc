@@ -42,7 +42,7 @@ class X4ProvisioningWorker {
   explicit X4ProvisioningWorker(keyferry::hil::ProvisioningAdapter& adapter) : adapter_(adapter) {}
 
   bool Start() {
-    return xTaskCreate(Run, "kf-x4-prov", 4096, this, 2, &task_) == pdPASS;
+    return xTaskCreate(Run, "kf-x4-prov", KEYFERRY_X4_PROVISIONING_STACK_BYTES, this, 2, &task_) == pdPASS;
   }
 
   void RequestService() { xTaskNotifyGive(task_); }

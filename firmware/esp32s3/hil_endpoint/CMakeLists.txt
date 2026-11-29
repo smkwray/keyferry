@@ -223,6 +223,14 @@ endif()
 project(keyferry_hil_endpoint)
 if(KEYFERRY_X4_PARTITION_DEFAULTS)
     keyferry_x4_disable_sdk_flash()
+    # Match the former main-task budget. The policy verifier alone uses 9440 bytes
+    # with the pinned compiler. Keep at least 12 KiB for callers, crypto and USB.
+    file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/main/x4_policy.h" x4_stack
+         REGEX "^#define KEYFERRY_X4_PROVISIONING_STACK_BYTES [0-9]+$")
+    string(REGEX MATCH "[0-9]+$" x4_stack "${x4_stack}")
+    math(EXPR x4_max_frame "${x4_stack} - 12288")
+    idf_component_get_property(x4_config kf_config_store COMPONENT_LIB)
+    target_compile_options(${x4_config} PRIVATE "-Werror=stack-usage=${x4_max_frame}")
     if(NOT "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}" VERSION_EQUAL "6.0.3")
         message(FATAL_ERROR "The X4 Classic app requires ESP-IDF v6.0.3")
     endif()

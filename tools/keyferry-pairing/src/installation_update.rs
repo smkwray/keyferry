@@ -116,7 +116,9 @@ pub(super) fn publish(
                 serde_json::to_vec(&selection).map_err(|_| "could not encode generation")?;
             // A failure can be ambiguous after rename. Never remove a generation
             // that the selector might already name.
-            replace_private_durable(&existing.join(INSTALLATION_MARKER), &marker)?;
+            let selector = InstallationSelection::marker_for(existing)
+                .map_err(|_| "could not select credential publication path")?;
+            replace_private_durable(&selector, &marker)?;
         }
         Ok(())
     })();

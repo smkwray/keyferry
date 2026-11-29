@@ -14,19 +14,14 @@ Push-Location $repo
 try {
     if ($Stage) {
         $version = if ($Stage -eq 'app') { '6.0.3' } else { '5.5.5' }
-        $expectedIdf = if ($Stage -eq 'app') {
-            (Get-Content -Raw -LiteralPath 'firmware/esp32s3/IDF_VERSION' | ConvertFrom-StringData).commit
-        } else {
-            'b774170ff46c393eeb5e495ea37936038d3f4f4f'
-        }
+        $env:PYTHONPYCACHEPREFIX = Join-Path $Scratch 'python-cache'
         . (Join-Path $PSScriptRoot 'idf_env.ps1') -ToolchainRoot $ToolchainRoot -IdfVersion $version -NoCcache
         if ((idf.py --version | Select-Object -Last 1) -notmatch "^ESP-IDF v$([regex]::Escape($version))(?:-dirty)?$") {
             throw "Unexpected ESP-IDF version for $Stage."
         }
         $checker = Join-Path $PSScriptRoot 'check_x4c_artifacts.py'
-        $sdkSource = python $checker --idf-source $env:IDF_PATH
+        $sdkSource = python $checker --idf-source $env:IDF_PATH --idf-version $version
         $toolchain = $sdkSource | ConvertFrom-Json -AsHashtable
-        if ($toolchain.idf_commit -ne $expectedIdf) { throw "ESP-IDF revision does not match the $Stage pin." }
         $compiler = (xtensa-esp32s3-elf-gcc --version | Select-Object -First 1)
         $toolchain.esp_idf = $version
         $toolchain.compiler = $compiler
@@ -42,7 +37,7 @@ try {
             $app = Join-Path $Scratch 'app/keyferry_hil_endpoint.bin'
             idf.py @options -C firmware/x4-classic/loader "-DKF_X4C_APP_IMAGE=$app" bootloader partition-table
         }
-        if ((python $checker --idf-source $env:IDF_PATH) -cne $sdkSource) {
+        if ((python $checker --idf-source $env:IDF_PATH --idf-version $version) -cne $sdkSource) {
             throw "ESP-IDF source changed during the $Stage build."
         }
         $toolchain | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Scratch "$Stage-tools.json")
@@ -77,12 +72,12 @@ try {
         }
         $publish = Join-Path $scratchDir 'package'
         New-Item -ItemType Directory -Path $publish | Out-Null
+        $env:PYTHONPYCACHEPREFIX = Join-Path $scratchDir 'python-cache'
         python -m scripts.x4c_package $scratchDir $publish $commit --reader-elf $ReaderElf
         if ((git rev-parse HEAD).Trim() -ne $commit -or (git status --porcelain --untracked-files=normal)) {
             throw 'Checkout changed during the build.'
         }
-        $kind = if ($ProvisioningDryRun) { 'x4c-provisioning-package' } else { 'x4c-package' }
-        $parent = Join-Path $build $kind
+        $parent = Join-Path $build 'x4c-package'
         New-Item -ItemType Directory -Force -Path $parent | Out-Null
         $output = Join-Path $parent $commit
         try {

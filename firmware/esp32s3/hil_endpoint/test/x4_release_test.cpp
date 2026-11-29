@@ -75,8 +75,10 @@ void xTaskNotifyGive(TaskHandle_t task) {
   if (task == g_x4_usb_service_task) ++usb.requests;
   else ++task->notifications;
 }
-int xTaskCreate(void (*entry)(void*), const char*, unsigned, void* context, unsigned,
+unsigned provisioning_stack_bytes{};
+int xTaskCreate(void (*entry)(void*), const char*, unsigned stack_bytes, void* context, unsigned,
                 TaskHandle_t* handle) {
+  provisioning_stack_bytes = stack_bytes;
   provisioning_task = {entry, context, 0};
   *handle = &provisioning_task;
   return pdPASS;
@@ -560,6 +562,7 @@ void StalledProvisioningResponseCannotDelayRelease() {
   x4::BackButton back;
   X4ProvisioningWorker worker(adapter);
   assert(worker.Start());
+  assert(provisioning_stack_bytes >= 9440 + 12288);
   const std::array<std::uint8_t, provisioning::kReportBytes> status{
       static_cast<std::uint8_t>(provisioning::Operation::kPolicyStatus)};
   tud_hid_set_report_cb(hil::kProvisioningHidInstance, 0, HID_REPORT_TYPE_OUTPUT,
