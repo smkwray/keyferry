@@ -267,6 +267,7 @@ pub(crate) struct Forwarder {
     connector: TlsConnector,
     peers: Box<dyn PeerSource>,
     state: Mutex<ForwardState>,
+    retired: Mutex<HashSet<String>>,
     refreshing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     captures: Mutex<HashMap<String, (Route, String)>>,
     capture_inventory: tokio::sync::Mutex<CaptureInventory>,
@@ -303,6 +304,7 @@ impl Forwarder {
             connector,
             peers,
             state: Mutex::new(ForwardState::default()),
+            retired: Mutex::default(),
             refreshing: Mutex::default(),
             captures: Mutex::new(HashMap::new()),
             capture_inventory: tokio::sync::Mutex::new(None),
@@ -492,7 +494,22 @@ impl Forwarder {
     }
 
     fn handles(&self, device: &str) -> bool {
-        self.credentials.contains_key(device)
+        self.credentials.contains_key(device) && !self.is_retired(device)
+    }
+
+    fn is_retired(&self, device: &str) -> bool {
+        self.retired
+            .lock()
+            .expect("forwarding retirement lock")
+            .contains(device)
+    }
+
+    pub(crate) fn retire(&self, device: &str) {
+        self.retired
+            .lock()
+            .expect("forwarding retirement lock")
+            .insert(device.to_owned());
+        self.state().holders.remove(device);
     }
 
     fn state(&self) -> MutexGuard<'_, ForwardState> {
@@ -509,7 +526,14 @@ impl Forwarder {
     ) -> OwnerExchange {
         // A failed connection sent nothing. Read-only observations may also
         // be repeated after a lost response; mutating requests never are.
+        let device = path
+            .strip_prefix("/v1/devices/")
+            .or_else(|| path.strip_prefix("/v2/devices/"))
+            .and_then(|rest| rest.split(['/', '?']).next());
         for attempt in 0..3 {
+            if device.is_some_and(|device| self.is_retired(device)) {
+                return OwnerExchange::NotSent("device.retired");
+            }
             let response = owner_exchange(
                 &self.connector,
                 &route.installation_id,
@@ -925,7 +949,9 @@ impl Forwarder {
     async fn overlay(self: &Arc<Self>, views: &mut [DeviceView]) {
         let needed = views
             .iter()
-            .filter(|view| view.link != "authenticated" && self.handles(&view.id))
+            .filter(|view| {
+                view.link != "authenticated" && view.link != "retired" && self.handles(&view.id)
+            })
             .map(|view| view.id.clone())
             .collect::<Vec<_>>();
         if needed.is_empty() {
@@ -933,7 +959,10 @@ impl Forwarder {
         }
         self.refresh_within(needed, STATUS_WAIT).await;
         let state = self.state();
-        for view in views.iter_mut().filter(|view| view.link != "authenticated") {
+        for view in views
+            .iter_mut()
+            .filter(|view| view.link != "authenticated" && view.link != "retired")
+        {
             if let Some(holder) = state
                 .holders
                 .get(&view.id)
@@ -1023,13 +1052,7 @@ impl Forwarder {
     async fn dispatch(self: &Arc<Self>, daemon: &Daemon, op: Op, body: &Bytes) -> Option<Response> {
         match op {
             Op::List => {
-                let mut views = daemon
-                    .0
-                    .devices
-                    .keys()
-                    .map(|id| daemon.device_view(id))
-                    .collect::<Result<Vec<_>, _>>()
-                    .ok()?;
+                let mut views = daemon.device_views().ok()?;
                 self.overlay(&mut views).await;
                 views.iter_mut().for_each(|view| daemon.name_view(view));
                 Some(Json(DevicesResponse { devices: views }).into_response())
@@ -2576,6 +2599,7 @@ mod tests {
 
     struct Harness {
         root: PathBuf,
+        owner: TestOwner,
         holder: Daemon,
         holder_device: SimulatorTransport,
         forwarder: Daemon,
@@ -2763,6 +2787,7 @@ mod tests {
             .unwrap();
         Harness {
             root,
+            owner,
             holder,
             holder_device,
             forwarder,
@@ -3335,6 +3360,78 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(error["error"], "text_stream.epoch");
+    }
+
+    #[tokio::test]
+    async fn fleet_retirement_denies_stale_forwarder_and_preserves_each_holders_floor() {
+        use keyferry_gateway::{retirement, InstallationCredentialSet};
+        let h = harness(None, FORWARDER_SECRET).await;
+        let source = h.root.join("synced/retirements");
+        std::fs::create_dir_all(&source).unwrap();
+        let holder_install = h.root.join("holder-state/installation");
+        let forwarder_install = h.root.join("forwarder-state/installation");
+        let creds = InstallationCredentialSet::load(h.root.join("holder")).unwrap();
+        let mut holder_sync =
+            crate::RetirementSync::new(&holder_install, Some(source.clone()), creds.identity());
+        holder_sync.start(&h.holder).unwrap();
+        let (_, devices) = call(&h.forwarder, "GET", "/v1/devices", None).await;
+        assert_eq!(devices["devices"][0]["link"], "authenticated");
+
+        retirement::publish(&source, &h.owner.retirement(DEVICE, 9)).unwrap();
+        let watch = tokio::spawn(holder_sync.watch(h.holder.clone()));
+        time::timeout(Duration::from_secs(5), async {
+            while h.holder.retirement_sequence(&device_id()) != Some(9) {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let command = Uuid::now_v7();
+        let (status, _) = call(
+            &h.forwarder,
+            "POST",
+            &format!("/v1/devices/{}/sequences", device_id()),
+            Some(sequence(command)),
+        )
+        .await;
+        assert!(!status.is_success());
+        assert_eq!(h.holder_device.execution_count(command), 0);
+        assert_eq!(h.forwarder.retirement_sequence(&device_id()), None);
+
+        let forward_creds = InstallationCredentialSet::load(h.root.join("forwarder")).unwrap();
+        let mut forward_sync = crate::RetirementSync::new(
+            &forwarder_install,
+            Some(source.clone()),
+            forward_creds.identity(),
+        );
+        forward_sync.start(&h.forwarder).unwrap();
+        let (_, devices) = call(&h.forwarder, "GET", "/v1/devices", None).await;
+        assert_eq!(devices["devices"][0]["link"], "retired");
+        assert_eq!(devices["devices"][0]["retirement_sequence"], 9);
+        watch.abort();
+        let lower = h.root.join("restored-inbox");
+        retirement::publish(&lower, &h.owner.retirement(DEVICE, 3)).unwrap();
+        for (install, identity) in [
+            (&holder_install, creds.identity()),
+            (&forwarder_install, forward_creds.identity()),
+        ] {
+            let restarted =
+                Daemon::with_tls_transports(MemoryTokenStore::new(FORWARDER_TOKEN), Vec::new())
+                    .unwrap();
+            crate::RetirementSync::new(install, Some(lower.clone()), identity)
+                .start(&restarted)
+                .unwrap();
+            let (status, device) = call(
+                &restarted,
+                "GET",
+                &format!("/v1/devices/{}", device_id()),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(device["link"], "retired");
+            assert_eq!(device["retirement_sequence"], 9);
+        }
     }
 
     #[tokio::test]

@@ -42,7 +42,7 @@ fn run_main() -> Result<(), keyferryd::DaemonError> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "keyferryd service\n  keyferryd [--port PORT]\n  keyferryd --config PATH [--port PORT] [--ble [--ble-single-shot]] [--tailnet-address IP] [--tailnet-port PORT]\n  keyferryd --installation DIRECTORY [--port PORT] [--ble-single-shot | --bluetooth off|auto] [--lan-interface NAME|auto]... [--tailnet-address IP] [--tailnet-port PROBE_PORT]\n\nAn issued installation enables nearby Bluetooth (unless --bluetooth off) and follows the local Tailscale IPv4 address automatically unless --tailnet-address is supplied. Each explicit --lan-interface enables owner-authorized device TLS and directed discovery on that interface only."
+            "keyferryd service\n  keyferryd [--port PORT]\n  keyferryd --config PATH [--port PORT] [--ble [--ble-single-shot]] [--tailnet-address IP] [--tailnet-port PORT]\n  keyferryd --installation DIRECTORY [--retirement-directory DIRECTORY] [--port PORT] [--ble-single-shot | --bluetooth off|auto] [--lan-interface NAME|auto]... [--tailnet-address IP] [--tailnet-port PROBE_PORT]\n\nAn issued installation enables nearby Bluetooth (unless --bluetooth off) and follows the local Tailscale IPv4 address automatically unless --tailnet-address is supplied. Each explicit --lan-interface enables owner-authorized device TLS and directed discovery on that interface only."
         );
         return Ok(());
     }
@@ -125,6 +125,8 @@ async fn run(
         ));
     }
     let port = options.port.unwrap_or(keyferryd::DEFAULT_PORT);
+    let has_installation = options.installation.is_some();
+    let mut retirement_watch = None;
     let (daemon, ble_transport, ble_multi, remote_installation) = if let Some(path) = options.config
     {
         let config = keyferryd::PairedRuntimeConfig::load(path)?;
@@ -161,20 +163,12 @@ async fn run(
         (daemon, ble_transport, None, None)
     } else if let Some(path) = options.installation {
         wait_for_authorization(&path).await;
-        let secret_stores = keyferryd::InstallationTlsSecretSet::load(path)?;
-        if secret_stores.is_empty() {
-            keyferryd::daemon_log!("keyferryd is waiting with no authorized devices");
-            return std::future::pending().await;
-        }
+        let credentials = keyferry_gateway::InstallationCredentialSet::load(&path)?;
+        let secret_stores = keyferryd::InstallationTlsSecretSet::from_credentials(&credentials)?;
         let transports = secret_stores
             .transports()
             .map_err(|error| keyferryd::DaemonError::Tls(error.to_string()))?;
-        let remote_installation = secret_stores
-            .iter()
-            .next()
-            .expect("an installation contains at least one device")
-            .clone();
-        let beacon_host_id = remote_installation.installation_id();
+        let remote_installation = secret_stores.iter().next().cloned();
         let devices = secret_stores
             .iter()
             .zip(transports.iter().cloned())
@@ -190,12 +184,21 @@ async fn run(
         let daemon =
             keyferryd::Daemon::with_tls_transports(keyferryd::FileTokenStore::default(), devices)?;
         daemon.remember_device_models();
-        daemon.enable_tailnet_forwarding(&secret_stores)?;
+        if !secret_stores.is_empty() {
+            daemon.enable_tailnet_forwarding(&secret_stores)?;
+        }
+        let mut retirements = keyferryd::RetirementSync::new(
+            &path,
+            options.retirement_directory,
+            credentials.identity(),
+        );
+        retirements.start(&daemon)?;
+        retirement_watch = Some(retirements);
         keyferryd::daemon_log!(
             "keyferryd ready for {} owner-authorized Keyferry device(s)",
             secret_stores.len()
         );
-        if !options.lan_interfaces.is_empty() {
+        if !secret_stores.is_empty() && !options.lan_interfaces.is_empty() {
             keyferryd::daemon_log!(
                 "keyferryd enabling owner-authorized Wi-Fi on selected interface(s): {}",
                 options
@@ -206,20 +209,22 @@ async fn run(
                     .join(", ")
             );
             tokio::spawn(keyferryd::HostBeacon::run_selected_multi(
-                beacon_host_id,
+                credentials.identity().installation_id(),
                 secret_stores.clone(),
                 transports.clone(),
                 options.lan_interfaces.clone(),
                 daemon.gateway_listener_registry(),
             ));
         }
-        let ble_multi = if options.bluetooth_off {
+        let ble_multi = if secret_stores.is_empty() {
+            None
+        } else if options.bluetooth_off {
             keyferryd::daemon_log!("keyferryd Bluetooth gateway off");
             None
         } else {
             Some((secret_stores, transports))
         };
-        (daemon, None, ble_multi, Some(remote_installation))
+        (daemon, None, ble_multi, remote_installation)
     } else {
         (
             keyferryd::Daemon::new(keyferryd::FileTokenStore::default())?,
@@ -234,6 +239,9 @@ async fn run(
     let mut services = tokio::task::JoinSet::new();
     let local_daemon = daemon.clone();
     services.spawn(async move { keyferryd::serve(local_daemon, address).await });
+    if let Some(retirement_watch) = retirement_watch {
+        services.spawn(retirement_watch.watch(daemon.clone()));
+    }
     let tailnet_port = options
         .tailnet_port
         .unwrap_or(keyferryd::DEFAULT_REMOTE_PORT);
@@ -263,7 +271,7 @@ async fn run(
                 tailnet_port,
             ));
         }
-        (None, Some(tailnet_ip)) => {
+        (None, Some(tailnet_ip)) if !has_installation => {
             let remote_address = SocketAddr::new(tailnet_ip, tailnet_port);
             let policy =
                 keyferryd::RemoteApiPolicy::new(keyferryd::FileTokenStore::remote_default())?;
@@ -274,7 +282,7 @@ async fn run(
                 keyferryd::serve_tailnet(daemon, remote_address, policy).await
             });
         }
-        (None, None) => {}
+        (None, _) => {}
     }
     let joined_service = async {
         services
@@ -393,6 +401,7 @@ struct Options {
     port: Option<u16>,
     config: Option<PathBuf>,
     installation: Option<PathBuf>,
+    retirement_directory: Option<PathBuf>,
     ble: bool,
     ble_single_shot: bool,
     /// `--bluetooth off` keeps an issued installation Wi-Fi/Tailscale-only: Bluetooth acquisition
@@ -408,6 +417,7 @@ fn parse_options(args: &[String]) -> Result<Options, keyferryd::DaemonError> {
         port: None,
         config: None,
         installation: None,
+        retirement_directory: None,
         ble: false,
         ble_single_shot: false,
         bluetooth_off: false,
@@ -457,6 +467,19 @@ fn parse_options(args: &[String]) -> Result<Options, keyferryd::DaemonError> {
                     ));
                 }
                 options.installation = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--retirement-directory" if options.retirement_directory.is_none() => {
+                let value = args
+                    .get(index + 1)
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .ok_or_else(|| {
+                        keyferryd::DaemonError::Tls(
+                            "--retirement-directory requires an absolute directory".to_owned(),
+                        )
+                    })?;
+                options.retirement_directory = Some(value);
                 index += 2;
             }
             "--first-hil" if options.config.is_none() => {
@@ -550,6 +573,11 @@ fn parse_options(args: &[String]) -> Result<Options, keyferryd::DaemonError> {
         ));
     }
     let has_credentials = options.config.is_some() || options.installation.is_some();
+    if options.retirement_directory.is_some() && options.installation.is_none() {
+        return Err(keyferryd::DaemonError::Tls(
+            "a retirement directory requires --installation".to_owned(),
+        ));
+    }
     if options.ble && !has_credentials {
         return Err(keyferryd::DaemonError::Tls(
             "--ble requires --config or --installation".to_owned(),

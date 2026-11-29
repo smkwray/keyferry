@@ -92,47 +92,46 @@ Wi-Fi policy and owner administration use `keyferry-pairing`; `keyferry-pairing 
 
 Before a Wi-Fi policy operation over USB, pause the board on the controller that holds it with `keyctl maintenance DEVICE begin`, and run `keyctl maintenance DEVICE finish` afterwards, even when the helper fails. Beginning maintenance interrupts the link and clears any published USB file. Policy files hold Wi-Fi passwords: keep them private and never print them. The setup commands create credentials and bootstrap files; they do not install or flash firmware.
 
-### Revoke a lost or suspect X4 Classic
+### Retire a lost or suspect X4 Classic
 
-Find its device UUID in your owner kit or a controller's device list. Run the following from the
-current extracted controller release on **every computer ever authorized for that X4**, including
-computers that could hold it for another controller over Tailscale. Use the same UUID each time.
-Keep any computer you have yet to update disconnected from Wi-Fi, Ethernet, Bluetooth and Tailscale.
-Mark each controller complete only after it verifies removal.
-Other boards keep their grants. A computer whose only grant was for the retired X4 stops serving.
+Set this up once on each computer authorized for the X4. Create a `retirements` folder beside the
+owner kit in your synced directory. Install or upgrade each controller with the absolute local path
+to that folder. On Windows add `-RetirementDirectory PATH` to `install.ps1`. On macOS add
+`--retirement-directory PATH` to `install.sh`. Upgrades preserve this setting. Only the computer
+that signs the retirement needs the owner password.
 
-Windows PowerShell:
+Find the X4's UUID in `keyctl devices`. On **one** computer, set the owner kit path and UUID, then
+run the retirement command. The prompt masks the password and pipes it to the helper on stdin.
+
+Windows PowerShell 7, from the extracted release directory:
 
 ```powershell
+$kit = 'PATH-TO-SYNCED-OWNER-KIT.json'
 $device = 'DEVICE-UUID'
-$release = @{
-    ControllerExecutable = '.\keyferry.exe'
-    DaemonExecutable = '.\keyferryd.exe'
-    PairingExecutable = '.\keyferry-pairing.exe'
-    CliExecutable = '.\keyctl.exe'
-    RevokeDevice = $device
-}
-.\install.ps1 @release -Mode Plan
-.\install.ps1 @release -Mode Apply
-.\install.ps1 @release -Mode Verify
+Read-Host 'Owner kit passphrase' -MaskInput | .\keyferry-pairing.exe retire-device --owner-kit $kit --device $device
 ```
 
-macOS Terminal:
+macOS Terminal, using the installed app:
 
 ```sh
+kit='PATH-TO-SYNCED-OWNER-KIT.json'
 device='DEVICE-UUID'
-sh ./install.sh --controller ./Keyferry.app --revoke-device "$device" --mode Plan
-sh ./install.sh --controller ./Keyferry.app --revoke-device "$device" --mode Apply
-sh ./install.sh --controller ./Keyferry.app --revoke-device "$device" --mode Verify
+/bin/bash -c 'IFS= read -rs -p "Owner kit passphrase: " pass || exit 1; printf "\n" >&2; printf "%s\n" "$pass"' |
+  "$HOME/Applications/Keyferry.app/Contents/MacOS/keyferry-pairing" retire-device --owner-kit "$kit" --device "$device"
 ```
 
-If Apply was interrupted, run it again. If a disconnected computer reports a missing network
-listener, check removal locally before reconnecting, then finish Verify. On Windows run
-`& "$env:LOCALAPPDATA\Programs\Keyferry\keyferry-pairing.exe" verify-installation-revoked --input "$env:LOCALAPPDATA\keyferry\installation" --device $device`.
-On macOS run
-`~/Applications/Keyferry.app/Contents/MacOS/keyferry-pairing verify-installation-revoked --input "$HOME/Library/Application Support/keyferry/installation" --device "$device"`.
-Keep the updated Keyferry state when restoring backups. Use a new device identity if you provision a
-replacement board.
+Leave the controllers online so they receive the signed record. Compare its `retirement_sequence`
+with the output of `keyctl status DEVICE-UUID` or `keyctl devices` on every authorized computer,
+using remote administration if needed. A controller has acknowledged when the X4 reports
+`"link": "retired"` and its `retirement_sequence` is at least the sequence the command printed.
+A controller that is offline or whose sync is stalled stays pending. Keep its Keyferry service
+stopped until its retirement folder has caught up, then start the service and confirm the same
+status. A controller that has acknowledged rejects the X4 directly and when asked to relay it.
+
+For later cleanup, remove the old grant files with `install.ps1 -RevokeDevice DEVICE-UUID` or
+`install.sh --revoke-device DEVICE-UUID`. Use the usual Plan, Apply and Verify modes with the
+current controller release. Keep the updated owner kit and controller state when restoring backups.
+Provision any replacement board with a new device identity.
 
 ## Controller network
 

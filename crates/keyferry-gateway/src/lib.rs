@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use ring::{
     digest::{digest, SHA256},
@@ -10,8 +10,12 @@ use ring::{
 };
 use std::{fmt, net::IpAddr};
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod durable_windows;
 mod installation;
 pub mod probe;
+pub mod retirement;
 pub mod roaming;
 pub mod tailnet;
 pub use installation::{

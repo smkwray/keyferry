@@ -4,7 +4,11 @@ mod installation_update;
 mod owner_kit;
 mod provisioning_host;
 
-use keyferry_gateway::{gateway_id_for_spki, InstallationCredentialSet, InstallationManifestV3};
+#[cfg(windows)]
+use keyferry_gateway::durable_windows;
+#[cfg(test)]
+use keyferry_gateway::InstallationManifestV3;
+use keyferry_gateway::{gateway_id_for_spki, InstallationCredentialSet};
 use keyferry_local_management::{
     generate_operation_id, hid::HidTransport, Client as LocalClient, Error as LocalError,
 };
@@ -293,6 +297,12 @@ fn run(
             writeln!(output, "gateway credential valid")
                 .map_err(|_| "could not write status")
         }
+        Some("retire-device") if args.len() == 5 && args[1] == "--owner-kit" && args[3] == "--device" => {
+            let record = retire_owner_device(Path::new(&args[2]), parse_uuid(&args[4])?, input)?;
+            write_json_line(output, &serde_json::json!({
+                "device_id": format_uuid(&record.device_id()), "retirement_sequence": record.sequence(),
+            }))
+        }
         Some("local-status")
             if args.len() == 3 && args[1] == "--owner-kit" =>
         {
@@ -546,7 +556,7 @@ fn run(
         }
         Some("--help" | "-h" | "help") => writeln!(
             output,
-            "keyferry-pairing [--bundle PATH] COMMAND\n  create --host-address IP --host-port PORT\n  set-wifi [--replace]  (reads one JSON object from stdin)\n  initialize-recovery\n  validate\n  materialize  (output directory from KEYFERRY_PAIRING_OUTPUT_DIR)\n  status\n  provision\n  migrate-roaming --owner-kit PATH  (reads a passphrase on stdin)\n  update-roaming --owner-kit PATH [--device UUID] --policy PATH  (reads a passphrase on stdin)\n  recover-initial-roaming-policy --owner-kit PATH [--device UUID] --output PATH  (reads a passphrase on stdin)\n  save-roaming-policy --output PATH [--replace]  (reads complete policy JSON)\n  create-owner-kit --output PATH  (reads and confirms a passphrase on stdin)\n  add-owner-device --owner-kit PATH  (reads a passphrase; adds one generated authority)\n  list-owner-devices --owner-kit PATH  (reads a passphrase; returns device identifiers only)\n  issue-installation --owner-kit PATH [--device UUID] --output DIRECTORY  (reads a passphrase on stdin)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --output DIR  (one stdin passphrase; offline mint+grant+header)\n  prepare-stick --x4-dry-run FIRST_SESSION_SHA256 --output DIR  (synthetic offline storage; no hardware)\n  grant-device-to-installation --owner-kit PATH --device UUID --installation DIR --output DIR\n  materialize-device-bootstrap --owner-kit PATH --device UUID --installation DIR --network-bundle DIR --output DIR\n  change-owner-kit-passphrase --owner-kit PATH  (reads current, new, confirmation)\n  validate-installation --input DIRECTORY\n  revoke-device-from-installation --device UUID --installation DIR --output DIR\n  validate-installation-revocation --existing DIR --candidate DIR --device UUID\n  verify-installation-revoked --input DIR --device UUID\n  validate-installation-upgrade --existing DIR --candidate DIR\n  export-gateway-credential --bundle PATH --port PORT --remote-token-file PATH --output PATH\n  validate-gateway-credential --input PATH\n  install-gateway-credential --input PATH\n  local-status --owner-kit PATH  (reads one passphrase; daemon/network independent)\n  local-status --owner-kit PATH --device UUID  (required for multi-device kits)\n  local-probe --owner-kit PATH [--device UUID] [--samples N]  (read-only USB probe metadata; passphrase from stdin)\n  local-recover --owner-kit PATH ACTION  (restart-network|forget-bluetooth|cancel-enrollment|usb-hid|ble-hid|reboot)\n  local-recover --owner-kit PATH --device UUID ACTION  (required for multi-device kits)\n  bootstrap-status --private-header PATH  (read-only exact-device policy status)\n  bootstrap-roaming --private-header PATH --installation DIR --network-bundle DIR --journal-dir DIR\n  local-status-bootstrap --private-header PATH\n  local-recover-bootstrap --private-header PATH ACTION"
+            "keyferry-pairing [--bundle PATH] COMMAND\n  create --host-address IP --host-port PORT\n  set-wifi [--replace]  (reads one JSON object from stdin)\n  initialize-recovery\n  validate\n  materialize  (output directory from KEYFERRY_PAIRING_OUTPUT_DIR)\n  status\n  provision\n  migrate-roaming --owner-kit PATH  (reads a passphrase on stdin)\n  update-roaming --owner-kit PATH [--device UUID] --policy PATH  (reads a passphrase on stdin)\n  recover-initial-roaming-policy --owner-kit PATH [--device UUID] --output PATH  (reads a passphrase on stdin)\n  save-roaming-policy --output PATH [--replace]  (reads complete policy JSON)\n  create-owner-kit --output PATH  (reads and confirms a passphrase on stdin)\n  add-owner-device --owner-kit PATH  (reads a passphrase; adds one generated authority)\n  retire-device --owner-kit PATH --device UUID  (one passphrase on stdin; publishes beside the owner kit)\n  list-owner-devices --owner-kit PATH  (reads a passphrase; returns device identifiers only)\n  issue-installation --owner-kit PATH [--device UUID] --output DIRECTORY  (reads a passphrase on stdin)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --output DIR  (one stdin passphrase; offline mint+grant+header)\n  prepare-stick --x4-dry-run FIRST_SESSION_SHA256 --output DIR  (synthetic offline storage; no hardware)\n  grant-device-to-installation --owner-kit PATH --device UUID --installation DIR --output DIR\n  materialize-device-bootstrap --owner-kit PATH --device UUID --installation DIR --network-bundle DIR --output DIR\n  change-owner-kit-passphrase --owner-kit PATH  (reads current, new, confirmation)\n  validate-installation --input DIRECTORY\n  revoke-device-from-installation --device UUID --installation DIR --output DIR\n  validate-installation-revocation --existing DIR --candidate DIR --device UUID\n  verify-installation-revoked --input DIR --device UUID\n  validate-installation-upgrade --existing DIR --candidate DIR\n  export-gateway-credential --bundle PATH --port PORT --remote-token-file PATH --output PATH\n  validate-gateway-credential --input PATH\n  install-gateway-credential --input PATH\n  local-status --owner-kit PATH  (reads one passphrase; daemon/network independent)\n  local-status --owner-kit PATH --device UUID  (required for multi-device kits)\n  local-probe --owner-kit PATH [--device UUID] [--samples N]  (read-only USB probe metadata; passphrase from stdin)\n  local-recover --owner-kit PATH ACTION  (restart-network|forget-bluetooth|cancel-enrollment|usb-hid|ble-hid|reboot)\n  local-recover --owner-kit PATH --device UUID ACTION  (required for multi-device kits)\n  bootstrap-status --private-header PATH  (read-only exact-device policy status)\n  bootstrap-roaming --private-header PATH --installation DIR --network-bundle DIR --journal-dir DIR\n  local-status-bootstrap --private-header PATH\n  local-recover-bootstrap --private-header PATH ACTION"
         )
         .map_err(|_| "could not write help"),
         _ => Err("use --help for the supported commands"),
@@ -1361,6 +1371,7 @@ fn create_owner_kit(
 }
 
 fn add_owner_device(owner_kit_path: &Path, input: &mut dyn Read) -> Result<[u8; 16], &'static str> {
+    let _authority = lock_owner_kit(owner_kit_path)?;
     let metadata =
         fs::symlink_metadata(owner_kit_path).map_err(|_| "owner-kit file is absent or invalid")?;
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
@@ -1418,6 +1429,41 @@ fn list_owner_devices(
             "device_ids": device_ids.iter().map(format_uuid).collect::<Vec<_>>(),
         }),
     )
+}
+
+fn lock_owner_kit(path: &Path) -> Result<fs::File, &'static str> {
+    installation_update::open_lock(&path.with_extension("update.lock"))
+        .map_err(|_| "another owner-kit update is running or the kit directory is unavailable")
+}
+
+fn retire_owner_device(
+    path: &Path,
+    device: [u8; 16],
+    input: &mut dyn Read,
+) -> Result<keyferry_gateway::retirement::Record, &'static str> {
+    let passphrases = read_secret_lines(input, 1)?;
+    let _authority = lock_owner_kit(path)?;
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file()) {
+        return Err("owner kit must be a regular unlinked file");
+    }
+    let kit = read_bounded(path, OWNER_KIT_MAX_BYTES)
+        .map_err(|_| "owner-kit file is absent or invalid")?;
+    let (updated, record) = owner_kit::retire_device(
+        &kit,
+        &passphrases[0],
+        device,
+        random_array()?,
+        random_array()?,
+    )
+    .map_err(|_| "owner-kit authentication or device retirement failed")?;
+    if let Some(updated) = updated {
+        replace_private_durable(path, &updated)?;
+    }
+    let directory = path.with_file_name(keyferry_gateway::retirement::DIRECTORY);
+    keyferry_gateway::retirement::publish(&directory, &record).map_err(|_| {
+        "retirement is saved in the owner kit but could not be published; retry the same command"
+    })?;
+    Ok(record)
 }
 
 fn issue_installation(
@@ -1584,6 +1630,7 @@ fn prepare_stick(
     input: &mut dyn Read,
 ) -> Result<(), &'static str> {
     let passphrases = read_secret_lines(input, 1)?;
+    let _authority = lock_owner_kit(owner_kit_path)?;
     let original = read_bounded(owner_kit_path, OWNER_KIT_MAX_BYTES)
         .map_err(|_| "owner-kit file is absent or invalid")?;
     owner_kit::device_ids(&original, passphrases[0].as_slice())
@@ -1605,6 +1652,7 @@ fn prepare_stick(
         write_new_owner_only(&staged_kit, &original)?;
         let secret_line = Zeroizing::new([passphrases[0].as_slice(), b"\n"].concat());
         let device = add_owner_device(&staged_kit, &mut secret_line.as_slice())?;
+        remove_private_durable(&staged_kit.with_extension("update.lock"))?;
         // Record identity before touching the live owner kit; retain staged ciphertext
         // for reconciliation after interruption. Never recover by generating a UUID.
         let changed = read_bounded(&staged_kit, OWNER_KIT_MAX_BYTES)
@@ -1761,6 +1809,7 @@ fn change_owner_kit_passphrase(
     owner_kit_path: &Path,
     input: &mut dyn Read,
 ) -> Result<(), &'static str> {
+    let _authority = lock_owner_kit(owner_kit_path)?;
     let metadata =
         fs::symlink_metadata(owner_kit_path).map_err(|_| "owner-kit file is absent or invalid")?;
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
@@ -2621,58 +2670,6 @@ fn rename_private_durable(source: &Path, destination: &Path) -> Result<(), &'sta
 fn rename_private_durable(source: &Path, destination: &Path) -> Result<(), &'static str> {
     durable_windows::rename_write_through(source, destination)
         .map_err(|_| "could not durably rename private journal")
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-mod durable_windows {
-    use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt, path::Path};
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MOVE_FILE_FLAGS,
-    };
-
-    pub(super) fn rename_write_through(source: &Path, destination: &Path) -> io::Result<()> {
-        let source = wide(source.as_os_str());
-        let destination = wide(destination.as_os_str());
-        // SAFETY: both buffers are owned, NUL-terminated UTF-16 paths and remain
-        // alive for the duration of the synchronous Win32 call. The destination
-        // does not exist, so replacement semantics are intentionally unnecessary.
-        let result = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_WRITE_THROUGH as MOVE_FILE_FLAGS,
-            )
-        };
-        if result == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(super) fn replace_write_through(source: &Path, destination: &Path) -> io::Result<()> {
-        let source = wide(source.as_os_str());
-        let destination = wide(destination.as_os_str());
-        // SAFETY: both buffers are owned, NUL-terminated UTF-16 paths and remain
-        // alive for the duration of the synchronous Win32 call.
-        let result = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) as MOVE_FILE_FLAGS,
-            )
-        };
-        if result == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn wide(value: &OsStr) -> Vec<u16> {
-        value.encode_wide().chain(Some(0)).collect()
-    }
 }
 
 fn write_json_replace_private<T: Serialize>(path: &Path, value: &T) -> Result<(), &'static str> {
@@ -4206,6 +4203,86 @@ mod tests {
 
     mod installation_update_regressions {
         use super::*;
+
+        #[test]
+        fn fleet_retirement_signs_once_and_blocks_owner_kit_reissuance() {
+            use keyferry_gateway::retirement;
+            let fixture = ExpansionFixture::new();
+            let device = keyferry_gateway::InstallationCredentials::load(&fixture.singleton)
+                .unwrap()
+                .device_id();
+            let arguments = [
+                "retire-device".to_owned(),
+                "--owner-kit".to_owned(),
+                fixture.kit.to_str().unwrap().to_owned(),
+                "--device".to_owned(),
+                format_uuid(&device),
+            ];
+            let mut output = Vec::new();
+            assert!(run(
+                &arguments,
+                &fixture.root.0,
+                &mut Cursor::new(b"wrong\n"),
+                &mut output
+            )
+            .is_err());
+            run(
+                &arguments,
+                &fixture.root.0,
+                &mut ExpansionFixture::input(),
+                &mut output,
+            )
+            .unwrap();
+            assert!(!String::from_utf8_lossy(&output).contains(EXPANSION_PASSPHRASE));
+            let authority = InstallationCredentialSet::load(&fixture.existing).unwrap();
+            let identity = authority.identity();
+            let inbox = fixture.kit.with_file_name(retirement::DIRECTORY);
+            let records =
+                retirement::read(&inbox, identity.owner_id(), identity.owner_ca_der(), false)
+                    .unwrap();
+            assert_eq!(records[&device].sequence(), 1);
+            let mut tampered = serde_json::to_value(&records[&device]).unwrap();
+            tampered["sequence"] = 2.into();
+            let tampered: retirement::Record = serde_json::from_value(tampered).unwrap();
+            let forged_inbox = fixture.root.0.join("forged");
+            retirement::publish(&forged_inbox, &tampered).unwrap();
+            assert!(retirement::read(
+                &forged_inbox,
+                identity.owner_id(),
+                identity.owner_ca_der(),
+                false
+            )
+            .is_err());
+            assert_eq!(
+                retire_owner_device(&fixture.kit, device, &mut ExpansionFixture::input()).unwrap(),
+                records[&device]
+            );
+            assert_eq!(
+                retire_owner_device(&fixture.kit, fixture.added, &mut ExpansionFixture::input())
+                    .unwrap()
+                    .sequence(),
+                2
+            );
+            assert!(issue_installation_for_device(
+                &fixture.kit,
+                device,
+                &fixture.root.0.join("reissue"),
+                &mut ExpansionFixture::input()
+            )
+            .is_err());
+            let local = retirement::local_directory(&fixture.singleton);
+            retirement::publish(&local, &records[&device]).unwrap();
+            let reinstall = fixture.root.0.join("reinstall");
+            assert_eq!(
+                installation_update::publish(
+                    &reinstall,
+                    Some(&fixture.singleton),
+                    None,
+                    |_| Ok(())
+                ),
+                Err("candidate includes a retired device grant")
+            );
+        }
 
         #[test]
         fn bootstrap_uses_the_surviving_grant_in_selected_generation() {

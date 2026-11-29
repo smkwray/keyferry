@@ -2,13 +2,14 @@
 set -eu
 
 usage() {
-    echo "usage: install_unix_controller.sh --controller Keyferry.app [--installation DIRECTORY] [--revoke-device UUID] [--lan-interface NAME|auto]... [--bluetooth off|auto] --mode Plan|Apply|Verify" >&2
+    echo "usage: install_unix_controller.sh --controller Keyferry.app [--installation DIRECTORY] [--revoke-device UUID] [--retirement-directory DIRECTORY] [--lan-interface NAME|auto]... [--bluetooth off|auto] --mode Plan|Apply|Verify" >&2
     exit 2
 }
 
 controller=
 installation=
 revoke_device=
+retirement_directory=
 mode=Plan
 lan_interfaces=
 lan_arguments=
@@ -21,6 +22,7 @@ while [ "$#" -gt 0 ]; do
         --controller) [ "$#" -ge 2 ] || usage; controller=$2; shift 2 ;;
         --installation) [ "$#" -ge 2 ] || usage; installation=$2; shift 2 ;;
         --revoke-device) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; revoke_device=$2; shift 2 ;;
+        --retirement-directory) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; retirement_directory=$2; shift 2 ;;
         --lan-interface)
             [ "$#" -ge 2 ] || usage
             lan_explicit=true
@@ -47,35 +49,43 @@ done
 [ -n "$controller" ] || usage
 # Program-only refreshes preserve the existing transport choices unless explicitly changed.
 existing_agent="$HOME/Library/LaunchAgents/io.github.smkwray.keyferryd.plist"
-if { [ -z "$installation" ] || [ -n "$revoke_device" ]; } && [ -f "$existing_agent" ]; then
+if [ -f "$existing_agent" ]; then
     old_lan=
     old_bluetooth=
+    old_retirement_directory=
     index=0
     while value=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:$index" "$existing_agent" 2>/dev/null); do
         index=$((index + 1))
         case "$value" in
-            --lan-interface|--bluetooth)
+            --lan-interface|--bluetooth|--retirement-directory)
                 argument=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:$index" "$existing_agent")
                 index=$((index + 1))
                 if [ "$value" = --lan-interface ]; then
                     case "$argument" in ''|*[!A-Za-z0-9._-]*) usage ;; esac
                     old_lan="${old_lan}${old_lan:+ }$argument"
-                else
+                elif [ "$value" = --bluetooth ]; then
                     case "$argument" in off|auto) old_bluetooth=$argument ;; *) usage ;; esac
+                else
+                    old_retirement_directory=$argument
                 fi
                 ;;
         esac
     done
-    if [ "$lan_explicit" = false ]; then
+    if { [ -z "$installation" ] || [ -n "$revoke_device" ]; } && [ "$lan_explicit" = false ]; then
         [ -n "$old_lan" ] || { echo "installed LAN settings are missing" >&2; exit 1; }
         lan_interfaces=$old_lan
         lan_arguments=
         for name in $lan_interfaces; do lan_arguments="$lan_arguments --lan-interface $name"; done
     fi
-    if [ "$bluetooth_explicit" = false ]; then
+    if { [ -z "$installation" ] || [ -n "$revoke_device" ]; } && [ "$bluetooth_explicit" = false ]; then
         [ -n "$old_bluetooth" ] || { echo "installed Bluetooth settings are missing" >&2; exit 1; }
         bluetooth=$old_bluetooth
     fi
+    retirement_directory=${retirement_directory:-$old_retirement_directory}
+fi
+if [ -n "$retirement_directory" ]; then
+    case "$retirement_directory" in /*) ;; *) usage ;; esac
+    [ -d "$retirement_directory" ] || { echo "retirement directory is unavailable" >&2; exit 1; }
 fi
 # Default: listen for sticks on every active private home/office network the computer joins.
 if [ -z "$lan_interfaces" ]; then
@@ -285,6 +295,7 @@ if [ "$mode" = Plan ]; then
         "installation_tree_sha256=$installation_hash" \
         "lan_interfaces=${lan_interfaces:-none}" \
         "bluetooth=$bluetooth" \
+        "retirement_directory=$retirement_directory" \
         "launch_agent=$launch_agent" \
         'daemon_runs=at-user-login-independent-of-desktop-app'
     exit 0
@@ -317,6 +328,7 @@ if [ "$mode" = Apply ]; then
         for name in $lan_interfaces; do set -- "$@" --lan-interface "$name"; done
         [ -z "$installation" ] || set -- "$@" --installation "$installation"
         [ -z "$revoke_device" ] || set -- "$@" --revoke-device "$revoke_device"
+        [ -z "$retirement_directory" ] || set -- "$@" --retirement-directory "$retirement_directory"
         exec "$source_pairing" with-install-lock "$state_root/.install-file.lock" /bin/sh "$0" "$@"
     fi
     if [ -d "$installed_installation" ]; then
@@ -395,6 +407,10 @@ if [ "$mode" = Apply ]; then
     /usr/libexec/PlistBuddy -c "Add :ProgramArguments:$argument_index string --bluetooth" "$plist_stage"
     argument_index=$((argument_index + 1))
     /usr/libexec/PlistBuddy -c "Add :ProgramArguments:$argument_index string $bluetooth" "$plist_stage"
+    if [ -n "$retirement_directory" ]; then
+        plutil -append ProgramArguments -string --retirement-directory "$plist_stage"
+        plutil -append ProgramArguments -string "$retirement_directory" "$plist_stage"
+    fi
     # CoreBluetooth/TCC requires the logged-in user session: use a LaunchAgent, not a
     # system LaunchDaemon. The daemon owns its BLE helper; closing the UI changes neither.
     plutil -insert RunAtLoad -bool true "$plist_stage"
@@ -442,6 +458,7 @@ if [ -d "$installed_installation" ]; then
 fi
 plutil -lint "$launch_agent" >/dev/null
 expected_command="$installed_daemon --installation $installed_installation$lan_arguments --bluetooth $bluetooth"
+[ -z "$retirement_directory" ] || expected_command="$expected_command --retirement-directory $retirement_directory"
 [ "$(plutil -extract StandardOutPath raw "$launch_agent")" = "$daemon_stdout" ] || exit 1
 [ "$(plutil -extract StandardErrorPath raw "$launch_agent")" = "$daemon_stderr" ] || exit 1
 [ "$(plutil -extract RunAtLoad raw "$launch_agent")" = true ] &&
@@ -487,11 +504,16 @@ if [ -n "$revoke_device" ]; then
     if [ "$authorized" = true ]; then
         inventory=$("$installed_cli" devices)
         if printf '%s\n' "$inventory" | grep -Fiq -- "$revoke_device"; then
-            echo "the running service still lists the retired device" >&2
-            exit 1
+            device_id=$(printf '%s' "$revoke_device" | tr '[:upper:]' '[:lower:]')
+            status=$("$installed_cli" status "$device_id")
+            printf '%s\n' "$status" | grep -Eq '"link"[[:space:]]*:[[:space:]]*"retired"' || {
+                echo "the running service still grants the retired device" >&2
+                exit 1
+            }
         fi
-    elif "$lsof_command" -nP -a -p "$daemon_pid" -iTCP -sTCP:LISTEN >/dev/null 2>&1; then
-        echo "an installation without device grants still has a controller listener" >&2
+    elif "$lsof_command" -nP -a -p "$daemon_pid" -iTCP -sTCP:LISTEN 2>/dev/null |
+         awk '/\(LISTEN\)/ && !/127\.0\.0\.1:8042 \(LISTEN\)/ {found = 1} END {exit !found}'; then
+        echo "an installation without device grants still has a device or remote listener" >&2
         exit 1
     fi
 fi

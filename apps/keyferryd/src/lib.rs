@@ -59,7 +59,9 @@ mod capture;
 mod discovery;
 mod forward;
 mod models;
+mod retirement;
 pub use models::UNKNOWN_MODEL;
+pub use retirement::RetirementSync;
 #[doc(hidden)]
 pub mod logging;
 mod tailnet;
@@ -546,6 +548,8 @@ pub struct DeviceView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_path: Option<String>,
     pub link: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retirement_sequence: Option<u64>,
     /// The owner controller holding the device's session when `link_path` is `tailnet`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
@@ -2005,6 +2009,7 @@ struct DaemonInner {
     token: String,
     epoch: Uuid,
     devices: HashMap<String, DeviceHandle>,
+    retired: Mutex<HashMap<String, u64>>,
     #[cfg(test)]
     metadata: Mutex<Vec<EventRecord>>,
     events: broadcast::Sender<EventRecord>,
@@ -2282,15 +2287,15 @@ impl Daemon {
         store: impl TokenStore + 'static,
         devices: Vec<(String, String, TlsTransport)>,
     ) -> Result<Self, DaemonError> {
-        if devices.is_empty() || devices.len() > keyferry_gateway::MAX_GATEWAY_DEVICES {
+        if devices.len() > keyferry_gateway::MAX_GATEWAY_DEVICES {
             return Err(DaemonError::Tls(
-                "TLS daemon requires between one and eight devices".to_owned(),
+                "TLS daemon supports at most eight devices".to_owned(),
             ));
         }
         let mut daemon_boot_id = [0_u8; 16];
         getrandom::fill(&mut daemon_boot_id)
             .map_err(|error| DaemonError::Io(io::Error::other(error.to_string())))?;
-        let installation_id = devices[0].2.host_id();
+        let installation_id = devices.first().map(|entry| entry.2.host_id());
         let mut entries = Vec::with_capacity(devices.len());
         for (device_id, label, transport) in devices {
             let configured_device = Uuid::parse_str(&device_id)
@@ -2300,7 +2305,7 @@ impl Daemon {
                     "paired device identifier does not match TLS credentials".to_owned(),
                 ));
             }
-            if transport.host_id() != installation_id {
+            if Some(transport.host_id()) != installation_id {
                 return Err(DaemonError::Tls(
                     "multi-device transports do not share one installation identity".to_owned(),
                 ));
@@ -2384,6 +2389,7 @@ impl Daemon {
             token,
             epoch,
             devices,
+            retired: Mutex::default(),
             #[cfg(test)]
             metadata: Mutex::new(Vec::new()),
             events,
@@ -2431,7 +2437,54 @@ impl Daemon {
     }
 
     fn gateway(&self, device_id: &str) -> Option<&GatewayAuthority> {
-        self.0.gateways.get(device_id)
+        self.retirement_sequence(device_id)
+            .is_none()
+            .then(|| self.0.gateways.get(device_id))
+            .flatten()
+    }
+
+    fn retirement_sequence(&self, id: &str) -> Option<u64> {
+        self.0
+            .retired
+            .lock()
+            .expect("retirement state lock")
+            .get(id)
+            .copied()
+    }
+
+    fn refuse_retired(&self, id: &str) -> Result<(), ApiError> {
+        if self.retirement_sequence(id).is_some() {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "device is retired"));
+        }
+        Ok(())
+    }
+
+    /// Called only with verified records, before exposing durable acknowledgment.
+    fn apply_retirement(&self, record: &keyferry_gateway::retirement::Record) {
+        let id = Uuid::from_bytes(record.device_id()).to_string();
+        self.inhibit_retired_device(&id);
+        let mut routes = self.0.owner_routes.lock().expect("owner route lock");
+        routes.retain(|(device, _), _| device != &id);
+        let mut retired = self.0.retired.lock().expect("retirement state lock");
+        let floor = retired.entry(id).or_default();
+        *floor = (*floor).max(record.sequence());
+    }
+
+    fn inhibit_retired_device(&self, id: &str) {
+        if let Some(gateway) = self.0.gateways.get(id) {
+            gateway.transport.retire();
+        }
+        if let Some(forwarder) = self.forwarder() {
+            forwarder.retire(id);
+        }
+        if let Some(handle) = self.0.devices.get(id) {
+            let mut device = handle.0.lock().expect("device runtime lock");
+            device.maintenance = true;
+            device.maintenance_epoch = device.maintenance_epoch.wrapping_add(1);
+            if let Some(command) = device.current.and_then(|id| device.commands.get(&id)) {
+                command.cancellation.cancel();
+            }
+        }
     }
 
     fn configure_owner_remote_installation(
@@ -3417,6 +3470,7 @@ impl Daemon {
     }
 
     fn lookup(&self, id: &str) -> Result<DeviceHandle, ApiError> {
+        self.refuse_retired(id)?;
         self.0
             .devices
             .get(id)
@@ -3425,7 +3479,31 @@ impl Daemon {
     }
 
     fn device_view(&self, id: &str) -> Result<DeviceView, ApiError> {
-        let handle = self.lookup(id)?;
+        if let Some(sequence) = self.retirement_sequence(id) {
+            let mut view = DeviceView {
+                id: id.to_owned(),
+                label: UNKNOWN_MODEL.to_owned(),
+                transport: "tls".to_owned(),
+                link_path: None,
+                link: "retired".to_owned(),
+                retirement_sequence: Some(sequence),
+                via: None,
+                mode: "locked".to_owned(),
+                armed: false,
+                maintenance: false,
+                arm_policy: "disarmed".to_owned(),
+                firmware: None,
+                active_command_id: None,
+                active_outcome: None,
+            };
+            self.name_view(&mut view);
+            return Ok(view);
+        }
+        let handle = self
+            .0
+            .devices
+            .get(id)
+            .ok_or_else(|| ApiError::not_found("device not found"))?;
         let mut view = {
             let device = handle.0.lock().expect("device runtime lock");
             view_from_runtime(id, &device, self.current_link_path(id))
@@ -3433,6 +3511,19 @@ impl Daemon {
         view.firmware = self.current_firmware(id);
         self.name_view(&mut view);
         Ok(view)
+    }
+
+    fn device_views(&self) -> Result<Vec<DeviceView>, ApiError> {
+        let retired = self.0.retired.lock().expect("retirement state lock");
+        let ids: std::collections::BTreeSet<_> = self
+            .0
+            .devices
+            .keys()
+            .chain(retired.keys())
+            .cloned()
+            .collect();
+        drop(retired);
+        ids.iter().map(|id| self.device_view(id)).collect()
     }
 
     /// Names a stick by its model: the board it reports (locally or through its holder), else
@@ -5449,6 +5540,9 @@ async fn gateway_probe(
     }
     let mut devices = Vec::with_capacity(daemon.0.devices.len());
     for (id, handle) in &daemon.0.devices {
+        if daemon.retirement_sequence(id).is_some() {
+            continue;
+        }
         let authority = daemon
             .gateway(id)
             .ok_or_else(|| ApiError::internal("configured device has no gateway authority"))?;
@@ -5546,12 +5640,10 @@ async fn route_proof(
     let bytes = keyferry_gateway::encode_route_proof_response(&proof.input, &proof.tag)
         .map_err(|_| ApiError::internal("endpoint route proof is invalid"))?;
     let proof_digest: [u8; 32] = Sha256::digest(bytes).into();
-    daemon
-        .0
-        .owner_routes
-        .lock()
-        .expect("owner route lock")
-        .insert(
+    {
+        let mut routes = daemon.0.owner_routes.lock().expect("owner route lock");
+        daemon.refuse_retired(&id)?;
+        routes.insert(
             (id, controller_installation_id),
             OwnerRouteLease {
                 endpoint_session_id: proof.input.endpoint_session_id,
@@ -5560,6 +5652,7 @@ async fn route_proof(
                     + Duration::from_millis(keyferry_gateway::ROUTE_PROOF_TTL_MS as u64),
             },
         );
+    }
     Ok(Json(RouteProofResponse {
         proof: encode_hex(&bytes),
     }))
@@ -6523,6 +6616,7 @@ fn fresh_owner_route(
     device_id: &str,
     installation_id: [u8; 16],
 ) -> Result<OwnerRouteLease, ApiError> {
+    daemon.refuse_retired(device_id)?;
     let key = (device_id.to_owned(), installation_id);
     let now = Instant::now();
     let mut routes = daemon.0.owner_routes.lock().expect("owner route lock");
@@ -6639,12 +6733,7 @@ async fn list_devices(
     headers: HeaderMap,
 ) -> Result<Json<DevicesResponse>, ApiError> {
     authorize(&headers, &daemon)?;
-    let devices = daemon
-        .0
-        .devices
-        .keys()
-        .map(|id| daemon.device_view(id))
-        .collect::<Result<Vec<_>, _>>()?;
+    let devices = daemon.device_views()?;
     Ok(Json(DevicesResponse { devices }))
 }
 
@@ -7378,6 +7467,7 @@ fn view_from_runtime(id: &str, device: &DeviceRuntime, link_path: Option<String>
             .arm_until
             .is_none_or(|deadline| Instant::now() < deadline);
     DeviceView {
+        retirement_sequence: None,
         id: id.to_owned(),
         label: device.label.clone(),
         transport: device.transport_name.clone(),

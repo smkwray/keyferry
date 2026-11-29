@@ -758,7 +758,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
         .expect("SHA-256 output has 32 bytes")
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

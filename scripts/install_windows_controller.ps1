@@ -11,6 +11,7 @@ param(
     [string]$InstallationDirectory,
     [ValidatePattern('^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$')]
     [string]$RevokeDevice,
+    [string]$RetirementDirectory,
     [string[]]$LanInterface = @(),
     # On by default; off makes the controller Wi-Fi/Tailscale-only.
     [ValidateSet('off', 'auto')]
@@ -35,7 +36,8 @@ $shortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Ke
 $currentAccount = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 # A program-only refresh preserves the installed transport selection unless explicitly changed.
-if ([string]::IsNullOrWhiteSpace($InstallationDirectory) -or $RevokeDevice) {
+$preserveTransport = [string]::IsNullOrWhiteSpace($InstallationDirectory) -or $RevokeDevice
+if ($preserveTransport -or -not $PSBoundParameters.ContainsKey('RetirementDirectory')) {
     $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($null -ne $existingTask) {
         $existingActions = @($existingTask.Actions)
@@ -43,14 +45,17 @@ if ([string]::IsNullOrWhiteSpace($InstallationDirectory) -or $RevokeDevice) {
             throw 'Cannot preserve settings from an unrecognized installed controller task.'
         }
         $installedArguments = $existingActions[0].Arguments
-        if (-not $PSBoundParameters.ContainsKey('LanInterface')) {
+        if ($preserveTransport -and -not $PSBoundParameters.ContainsKey('LanInterface')) {
             $LanInterface = @([regex]::Matches($installedArguments, '--lan-interface "([^"\r\n]+)"') |
                 ForEach-Object { $_.Groups[1].Value })
             if ($LanInterface.Count -eq 0) { throw 'Installed LAN settings are missing.' }
         }
-        if (-not $PSBoundParameters.ContainsKey('Bluetooth')) {
+        if ($preserveTransport -and -not $PSBoundParameters.ContainsKey('Bluetooth')) {
             $Bluetooth = [regex]::Match($installedArguments, '--bluetooth (auto|off)').Groups[1].Value
             if (-not $Bluetooth) { throw 'Installed Bluetooth settings are missing.' }
+        }
+        if (-not $PSBoundParameters.ContainsKey('RetirementDirectory')) {
+            $RetirementDirectory = [regex]::Match($installedArguments, '--retirement-directory "([^"\r\n]+)"').Groups[1].Value
         }
     }
 }
@@ -76,6 +81,14 @@ if ($lanArguments.Length -gt 0) {
     $expectedArguments += " $lanArguments"
 }
 $expectedArguments += " --bluetooth $Bluetooth"
+if ($RetirementDirectory) {
+    if ($RetirementDirectory -match '["\r\n]' -or -not [IO.Path]::IsPathFullyQualified($RetirementDirectory) -or
+        -not (Test-Path -LiteralPath $RetirementDirectory -PathType Container)) {
+        throw 'RetirementDirectory must be an existing absolute directory.'
+    }
+    $RetirementDirectory = (Get-Item -LiteralPath $RetirementDirectory).FullName.TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $expectedArguments += " --retirement-directory `"$RetirementDirectory`""
+}
 
 function Get-AccountSid {
     param([string]$Account)
@@ -583,12 +596,13 @@ if ($null -eq $daemonProcessId) {
 }
 if ($RevokeDevice) {
     if ($authorized) {
-        $inventory = & $installedCli devices
-        if ($LASTEXITCODE -ne 0 -or ($inventory -join "`n").Contains($RevokeDevice.ToLowerInvariant())) {
+        $inventory = & $installedCli devices | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or @($inventory.devices | Where-Object { $_.id -ieq $RevokeDevice -and $_.link -cne 'retired' }).Count -ne 0) {
             throw 'The running service did not verify removal of this device.'
         }
-    } elseif (Get-NetTCPConnection -State Listen -OwningProcess $daemonProcessId -ErrorAction SilentlyContinue) {
-        throw 'An installation without device grants still has a controller listener.'
+    } elseif (Get-NetTCPConnection -State Listen -OwningProcess $daemonProcessId -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalAddress -ne '127.0.0.1' -or $_.LocalPort -ne 8042 }) {
+        throw 'An installation without device grants still has a device or remote listener.'
     }
 }
 if ($authorized) {

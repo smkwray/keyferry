@@ -88,6 +88,22 @@ pub(super) fn publish(
             write_expanded_installation(&stage, &reduced)?;
         }
         let staged = load(&stage)?;
+        let authority = staged.identity();
+        let retired = keyferry_gateway::retirement::read(
+            &keyferry_gateway::retirement::local_directory(existing),
+            authority.owner_id(),
+            authority.owner_ca_der(),
+            true,
+        )
+        .map_err(|_| "the installed retirement journal is invalid")?;
+        if staged.iter().any(|grant| {
+            retired.contains_key(&grant.device_id())
+                && current
+                    .as_ref()
+                    .is_none_or(|set| set.get(grant.device_id()).is_none())
+        }) {
+            return Err("candidate includes a retired device grant");
+        }
         if let Some(current) = &current {
             if let Some(device) = device {
                 validate_revocation(current, &staged, device)?;
@@ -254,7 +270,7 @@ fn sync_tree(path: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn open_lock(path: &Path) -> Result<fs::File, &'static str> {
+pub(super) fn open_lock(path: &Path) -> Result<fs::File, &'static str> {
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)

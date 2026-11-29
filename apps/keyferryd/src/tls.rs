@@ -35,10 +35,10 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore},
     time::{self, Duration},
 };
-use tokio_rustls::{server::TlsStream, TlsAcceptor, TlsConnector};
+use tokio_rustls::{server::TlsStream, LazyConfigAcceptor, TlsAcceptor, TlsConnector};
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
@@ -512,6 +512,10 @@ impl InstallationTlsSecretStore {
 impl InstallationTlsSecretSet {
     pub fn load(root: impl Into<PathBuf>) -> io::Result<Self> {
         let credentials = InstallationCredentialSet::load(root.into())?;
+        Self::from_credentials(&credentials)
+    }
+
+    pub fn from_credentials(credentials: &InstallationCredentialSet) -> io::Result<Self> {
         let stores = credentials
             .iter()
             .cloned()
@@ -677,6 +681,7 @@ struct TlsTransportInner {
     fault_handler: std::sync::Mutex<Option<Handler>>,
     command_diagnostic: std::sync::Mutex<Option<TransportDiagnostic>>,
     maintenance: AtomicBool,
+    retired: watch::Sender<bool>,
     legacy_wifi_reconnect: AtomicBool,
     legacy_bluetooth_reconnect: AtomicBool,
 }
@@ -766,6 +771,7 @@ impl TlsTransport {
                 fault_handler: std::sync::Mutex::new(None),
                 command_diagnostic: std::sync::Mutex::new(None),
                 maintenance: AtomicBool::new(false),
+                retired: watch::channel(false).0,
                 legacy_wifi_reconnect: AtomicBool::new(false),
                 legacy_bluetooth_reconnect: AtomicBool::new(false),
             }),
@@ -841,11 +847,14 @@ impl TlsTransport {
 
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.inner.ready.load(Ordering::Acquire)
+        !self.is_retired() && self.inner.ready.load(Ordering::Acquire)
     }
 
     #[must_use]
     pub fn session_snapshot(&self) -> Option<TlsSessionSnapshot> {
+        if self.is_retired() {
+            return None;
+        }
         self.inner
             .session_snapshot
             .read()
@@ -873,7 +882,16 @@ impl TlsTransport {
 
     #[must_use]
     pub fn is_in_maintenance(&self) -> bool {
-        self.inner.maintenance.load(Ordering::Acquire)
+        self.is_retired() || self.inner.maintenance.load(Ordering::Acquire)
+    }
+
+    fn is_retired(&self) -> bool {
+        *self.inner.retired.borrow()
+    }
+
+    pub(crate) fn retire(&self) {
+        self.inner.retired.send_replace(true);
+        self.cancel_gateway_handoff_candidate();
     }
 
     /// Prevent new authenticated sessions and close the current one only after
@@ -1043,6 +1061,9 @@ impl TlsTransport {
         });
         let (request_tx, request_rx) = mpsc::channel(1);
         let mut session = self.inner.session.lock().await;
+        if self.is_in_maintenance() {
+            return Err(TlsTransportError::Maintenance);
+        }
         if session.is_some() {
             return Err(TlsTransportError::AlreadyAccepted);
         }
@@ -1062,14 +1083,18 @@ impl TlsTransport {
             "device session ready: device={}; path={link_path:?}",
             uuid::Uuid::from_bytes(self.device_id())
         );
-        tokio::spawn(connection_actor(
-            self.clone(),
-            stream,
-            next_sequence,
-            request_rx,
-            session_id,
-            pointer_extended,
-        ));
+        let transport = self.clone();
+        tokio::spawn(async move {
+            let mut retired = transport.inner.retired.subscribe();
+            // Dropping the stream runs the endpoint's ordinary link-loss release path.
+            tokio::select! {
+                biased;
+                _ = retired.wait_for(|retired| *retired) => {}
+                () = connection_actor(transport.clone(), stream, next_sequence,
+                                      request_rx, session_id, pointer_extended) => return,
+            }
+            clear_connection(&transport, session_id).await;
+        });
         Ok(())
     }
 
@@ -1191,13 +1216,18 @@ impl TlsTransport {
                 .legacy_bluetooth_reconnect
                 .swap(false, Ordering::AcqRel),
         };
-        let result = authenticate_stream(
-            &self.acceptor(),
+        let mut retired = self.inner.retired.subscribe();
+        let acceptor = self.acceptor();
+        let result = tokio::select! {
+            biased;
+            _ = retired.wait_for(|retired| *retired) => return Err(TlsTransportError::Maintenance),
+            result = authenticate_stream(
+            &acceptor,
             stream,
             &self.inner.credentials,
             !legacy_reconnect,
-        )
-        .await;
+            ) => result,
+        };
         self.finish_authentication(result, link_path, legacy_reconnect)
             .await
     }
@@ -1226,8 +1256,12 @@ impl TlsTransport {
                 .legacy_bluetooth_reconnect
                 .swap(false, Ordering::AcqRel),
         };
-        let result =
-            authenticate_tls_stream(stream, &self.inner.credentials, !legacy_reconnect).await;
+        let mut retired = self.inner.retired.subscribe();
+        let result = tokio::select! {
+            biased;
+            _ = retired.wait_for(|retired| *retired) => return Err(TlsTransportError::Maintenance),
+            result = authenticate_tls_stream(stream, &self.inner.credentials, !legacy_reconnect) => result,
+        };
         self.finish_authentication(result, link_path, legacy_reconnect)
             .await
     }
@@ -1706,7 +1740,7 @@ pub struct MultiTlsListener {
 
 #[derive(Clone)]
 pub struct MultiTlsRouter {
-    acceptor: TlsAcceptor,
+    config: Arc<ServerConfig>,
     transports: Arc<HashMap<String, TlsTransport>>,
 }
 
@@ -1821,7 +1855,7 @@ impl MultiTlsRouter {
             ));
         }
         Ok(Self {
-            acceptor: TlsAcceptor::from(config),
+            config,
             transports: Arc::new(by_name),
         })
     }
@@ -1834,20 +1868,21 @@ impl MultiTlsRouter {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let stream = time::timeout(AUTHENTICATION_TIMEOUT, self.acceptor.accept(stream))
-            .await
-            .map_err(|_| TlsTransportError::AuthenticationTimeout)?
-            .map_err(|error| TlsTransportError::Tls(error.to_string()))?;
-        let server_name = stream
-            .get_ref()
-            .1
-            .server_name()
-            .ok_or(TlsTransportError::Authentication)?
-            .to_owned();
-        let transport = self
-            .transports
-            .get(&server_name)
-            .ok_or(TlsTransportError::Authentication)?;
+        let (transport, stream) = time::timeout(AUTHENTICATION_TIMEOUT, async {
+            let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+                .await.map_err(|error| TlsTransportError::Tls(error.to_string()))?;
+            let hello = start.client_hello();
+            let transport = hello.server_name().and_then(|name| self.transports.get(name))
+                .ok_or_else(|| TlsTransportError::Tls("device TLS server name is not authorized".to_owned()))?;
+            let mut retired = transport.inner.retired.subscribe();
+            let stream = tokio::select! {
+                biased;
+                _ = retired.wait_for(|retired| *retired) => return Err(TlsTransportError::Maintenance),
+                result = start.into_stream(self.config.clone()) => result
+                    .map_err(|error| TlsTransportError::Tls(error.to_string()))?,
+            };
+            Ok((transport, stream))
+        }).await.map_err(|_| TlsTransportError::AuthenticationTimeout)??;
         let device_id = transport.device_id();
         transport.accept_tls_stream_on(stream, link_path).await?;
         Ok(device_id)
@@ -4110,6 +4145,7 @@ pub(crate) mod test_support {
     pub(crate) struct TestOwner {
         owner_id: [u8; 16],
         issuer: CertifiedIssuer<'static, KeyPair>,
+        owner_key_der: Vec<u8>,
     }
 
     impl TestOwner {
@@ -4120,8 +4156,24 @@ pub(crate) mod test_support {
             parameters.key_usages = vec![KeyUsagePurpose::KeyCertSign];
             Self {
                 owner_id,
+                owner_key_der: owner_key.serialize_der(),
                 issuer: CertifiedIssuer::self_signed(parameters, owner_key).expect("owner CA"),
             }
+        }
+
+        pub(crate) fn retirement(
+            &self,
+            device: [u8; 16],
+            sequence: u64,
+        ) -> keyferry_gateway::retirement::Record {
+            keyferry_gateway::retirement::Record::sign(
+                &self.owner_key_der,
+                self.owner_id,
+                self.issuer.der().as_ref(),
+                device,
+                sequence,
+            )
+            .unwrap()
         }
 
         /// Writes one singleton installation for `device_id` and returns its identity and SPKI.
@@ -6643,6 +6695,79 @@ pub(crate) mod tests {
             ready.message_type,
             keyferry_protocol::message::SESSION_READY
         );
+    }
+
+    #[tokio::test]
+    async fn fleet_retirement_closes_live_tls_and_refuses_wifi_and_ble() {
+        let root =
+            std::env::temp_dir().join(format!("keyferry-retirement-{}", uuid::Uuid::now_v7()));
+        let install = root.join("installation");
+        let device = [0x46; 16];
+        let owner = test_support::TestOwner::new([0x47; 16]);
+        owner.issue(&install, device, [0x48; 32]);
+        let credentials = InstallationCredentialSet::load(&install).unwrap();
+        let stores = InstallationTlsSecretSet::from_credentials(&credentials).unwrap();
+        let store = stores.iter().next().unwrap();
+        let transports = stores.transports().unwrap();
+        let transport = &transports[0];
+        let router = MultiTlsRouter::new(&stores, transports.clone()).unwrap();
+        let daemon = crate::Daemon::with_tls_transport(
+            crate::MemoryTokenStore::new("test-token-123456"),
+            uuid::Uuid::from_bytes(device).to_string(),
+            "Fixture".to_owned(),
+            transport.clone(),
+        )
+        .unwrap();
+        let (host, stick) = duplex(8192);
+        let secret = store.load_link_secret(device).unwrap();
+        let peer_credentials = TlsCredentials::new(
+            store.load_or_create_host_identity().unwrap(),
+            device,
+            secret,
+        );
+        let (accepted, (mut stick, _)) = tokio::join!(
+            router.accept_stream_on(host, TlsLinkPath::Wifi),
+            respond_on_name(
+                stick,
+                &peer_credentials,
+                &secret,
+                true,
+                store.device_server_name()
+            )
+        );
+        assert_eq!(accepted.unwrap(), device);
+        assert!(transport.is_ready());
+        let source = root.join("shared");
+        keyferry_gateway::retirement::publish(&source, &owner.retirement(device, 1)).unwrap();
+        crate::RetirementSync::new(&install, Some(source), credentials.identity())
+            .start(&daemon)
+            .unwrap();
+        assert!(!transport.is_ready());
+        assert!(transport.session_snapshot().is_none());
+        assert!(time::timeout(Duration::from_secs(1), stick.read_u8())
+            .await
+            .unwrap()
+            .is_err());
+        let (host, _stick) = duplex(8192);
+        assert!(matches!(
+            transport
+                .accept_stream_on(host, TlsLinkPath::Bluetooth)
+                .await,
+            Err(TlsTransportError::Maintenance)
+        ));
+        let (host, stick) = duplex(8192);
+        let server = ServerName::try_from(store.device_server_name().to_owned()).unwrap();
+        let connector = pinned_connector(
+            &peer_credentials,
+            peer_credentials.identity().certificate_der(),
+        );
+        let (host_result, peer_result) = tokio::join!(
+            router.accept_stream_on(host, TlsLinkPath::Wifi),
+            connector.connect(server, stick)
+        );
+        assert!(matches!(host_result, Err(TlsTransportError::Maintenance)));
+        assert!(peer_result.is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
