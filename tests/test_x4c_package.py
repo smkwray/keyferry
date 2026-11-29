@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -343,8 +344,24 @@ class PackageTest(unittest.TestCase):
             self.assertTrue(apply(installed, (full,)) == stock)
 
             anchor = private / "anchor.bin"
-            write_private_file(anchor, recovery_anchor(images["kf_nvs"]))
-            subprocess.run([os.environ["KEYFERRY_X4C_RUNTIME_TEST"], slot, anchor], check=True)
+            raw_anchor = recovery_anchor(images["kf_nvs"])
+            write_private_file(anchor, raw_anchor)
+            payload = original[28:28 + int.from_bytes(original[16:20], "big")]
+            ca_size = int.from_bytes(payload[184:186], "big")
+            ca_hash = hashlib.sha256(payload[192:192 + ca_size]).digest()
+            policy_input = b"keyferry/policy/v2" + payload[:88] + payload[120:152] + payload[184:]
+            policy_hash = hashlib.sha256(policy_input).digest()
+            salt_input = b"keyferry/link-salt/v2" + payload[16:32] + payload[:16] + payload[64:72]
+            salt = hashlib.sha256(salt_input).digest()
+            extract = hmac.digest(salt, raw_anchor[96:128], "sha256")
+            auth_key = hmac.digest(extract, b"keyferry/policy-auth-key/v2\x01", "sha256")
+            auth_input = b"keyferry/policy-auth/v2" + policy_hash
+            auth_tag = hmac.digest(auth_key, auth_input, "sha256")
+            transcript = private / "policy-crypto.bin"
+            write_private_file(transcript, policy_input + salt_input + auth_input + ca_hash +
+                               policy_hash + salt + auth_key + auth_tag)
+            firmware_check = [os.environ["KEYFERRY_X4C_RUNTIME_TEST"], slot, anchor, transcript]
+            subprocess.run([*firmware_check, "accept"], check=True)
 
             existing = pending / "prepare/installation"
             revoked = private / "revoked"
@@ -367,6 +384,7 @@ class PackageTest(unittest.TestCase):
                 manifest_bytes = manifest_path.read_bytes()
                 manifest_path.write_bytes(manifest_bytes.replace(sha256(original).encode(), sha256(wrong_tag).encode()))
                 try:
+                    subprocess.run([*firmware_check, "reject"], check=True)
                     with self.assertRaisesRegex(ValueError, "authenticated staged X4 storage"):
                         load_provisioning(pending, receipt_sha256, root, pairing=pairing)
                 finally:

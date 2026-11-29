@@ -3149,7 +3149,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let prompt_group: u32 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
-        let caller_group = std::process::Command::new("ps")
+        let caller_group = keyferry_core::process::command("/bin/ps")
             .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
             .output()
             .unwrap();

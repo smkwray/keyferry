@@ -548,7 +548,51 @@ void TestProvisionedBootRequiresAnActiveMatchingAnchor() {
   assert(flash.write_attempts == 0 && anchor.write_attempts == 0);
 }
 
-void CheckPreparedStorage(const char* slot_file, const char* anchor_file) {
+// The host fixture supplies independent SHA-256/HKDF/HMAC results with their
+// exact inputs so the production verifier must use the same bytes and domains.
+class PreparedPolicyCrypto final : public keyferry::config::RoamingPolicyCrypto {
+ public:
+  using Hash = std::array<std::uint8_t, 32>;
+  keyferry::config::PolicyHashInput policy_input{};
+  keyferry::roaming::LinkSaltInput salt_input{};
+  keyferry::config::PolicyAuthInput auth_input{};
+  Hash ca_hash{}, policy_hash{}, salt{}, auth_key{}, auth_tag{}, recovery_secret{};
+  const std::uint8_t* ca{};
+  std::size_t ca_length{};
+
+  bool Sha256(const std::uint8_t* input, std::size_t length, std::uint8_t output[32]) override {
+    return CopyIf(input, length, ca, ca_length, ca_hash, output) ||
+           CopyIf(input, length, policy_input.data(), policy_input.size(), policy_hash, output) ||
+           CopyIf(input, length, salt_input.data(), salt_input.size(), salt, output);
+  }
+  bool HkdfSha256(const std::uint8_t* key, std::size_t key_length,
+                  const std::uint8_t* input_salt, std::size_t salt_length,
+                  const std::uint8_t* info, std::size_t info_length,
+                  std::uint8_t output[32]) override {
+    constexpr auto domain = keyferry::protocol::kRoamingPolicyAuthKeyDomain;
+    return key_length == recovery_secret.size() &&
+           std::equal(recovery_secret.begin(), recovery_secret.end(), key) &&
+           salt_length == salt.size() && std::equal(salt.begin(), salt.end(), input_salt) &&
+           CopyIf(info, info_length, domain.data(), domain.size(), auth_key, output);
+  }
+  bool HmacSha256(const std::uint8_t key[32], const std::uint8_t* input, std::size_t length,
+                  std::uint8_t output[32]) override {
+    return std::equal(auth_key.begin(), auth_key.end(), key) &&
+           CopyIf(input, length, auth_input.data(), auth_input.size(), auth_tag, output);
+  }
+
+ private:
+  static bool CopyIf(const std::uint8_t* input, std::size_t length,
+                     const std::uint8_t* expected, std::size_t expected_length,
+                     const Hash& value, std::uint8_t output[32]) {
+    if (length != expected_length || !std::equal(input, input + length, expected)) return false;
+    std::copy(value.begin(), value.end(), output);
+    return true;
+  }
+};
+
+void CheckPreparedStorage(const char* slot_file, const char* anchor_file,
+                          const char* crypto_file, bool expected_authentication) {
   using namespace keyferry::config;
   const auto read = [](const char* file, auto* bytes) {
     std::ifstream stream(file, std::ios::binary);
@@ -576,6 +620,27 @@ void CheckPreparedStorage(const char* slot_file, const char* anchor_file) {
   assert(EncodeRecoveryAnchor(inspection.anchor, &encoded_anchor));
   assert(std::equal(encoded_slot.begin(), encoded_slot.end(), partition.begin()));
   assert(encoded_anchor == anchor);
+  PreparedPolicyCrypto crypto;
+  std::ifstream transcript(crypto_file, std::ios::binary);
+  const auto read_crypto = [&transcript](auto& bytes) {
+    assert(transcript.read(reinterpret_cast<char*>(bytes.data()),
+                           static_cast<std::streamsize>(bytes.size())));
+  };
+  read_crypto(crypto.policy_input);
+  read_crypto(crypto.salt_input);
+  read_crypto(crypto.auth_input);
+  read_crypto(crypto.ca_hash);
+  read_crypto(crypto.policy_hash);
+  read_crypto(crypto.salt);
+  read_crypto(crypto.auth_key);
+  read_crypto(crypto.auth_tag);
+  assert(transcript.peek() == std::ifstream::traits_type::eof());
+  crypto.ca = config.owner_ca_der.data();
+  crypto.ca_length = config.owner_ca_length;
+  crypto.recovery_secret = inspection.anchor.device_recovery_secret;
+  AuthenticatedPolicyIdentity authenticated{};
+  assert(VerifyAuthenticatedRoamingPolicy(config, inspection.anchor.device_recovery_secret, crypto,
+                                          &authenticated) == expected_authentication);
 }
 
 }  // namespace
@@ -589,8 +654,9 @@ int main(int argc, char** argv) {
   TestCompleteBootResolutionMatrix();
   TestOperationalBootNeverFallsBackAfterAnchorExists();
   TestProvisionedBootRequiresAnActiveMatchingAnchor();
-  if (argc == 3) {
-    CheckPreparedStorage(argv[1], argv[2]);
+  if (argc == 5) {
+    assert(std::strcmp(argv[4], "accept") == 0 || std::strcmp(argv[4], "reject") == 0);
+    CheckPreparedStorage(argv[1], argv[2], argv[3], std::strcmp(argv[4], "accept") == 0);
   } else {
     assert(argc == 1);
   }
