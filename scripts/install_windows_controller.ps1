@@ -412,8 +412,18 @@ $hadPairing = $false
 $hadCli = $false
 $hadInstallation = $false
 $hadShortcut = $false
+$installMutex = $null
+$ownsInstallMutex = $false
 try {
 if ($Mode -eq 'Apply') {
+    $installMutex = [Threading.Mutex]::new($false, "Global\KeyferryControllerInstall-$currentSid")
+    try {
+        $ownsInstallMutex = $installMutex.WaitOne(0)
+    } catch [Threading.AbandonedMutexException] {
+        $ownsInstallMutex = $true
+    }
+    if (-not $ownsInstallMutex) { throw 'Another Keyferry installation is already in progress.' }
+
     if ($RevokeDevice) {
         & $sourcePairing validate-installation-revocation --existing $installedInstallation `
             --candidate $sourceInstallation --device $RevokeDevice | Out-Null
@@ -664,47 +674,52 @@ $applySucceeded = $Mode -eq 'Apply'
 
 Write-Output "Verification OK: Keyferry is installed for $currentAccount as a controller and nearby gateway; its hidden service is running independently of the desktop app and starts at user login."
 } finally {
-    if ($applyStarted -and -not $applySucceeded) {
-        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-        }
-        Stop-InstalledProcess -Name 'keyferryd' -ExactPath $installedDaemon
-        Stop-InstalledProcess -Name 'keyferry' -ExactPath $installedController
-        Restore-InstalledFile (Join-Path $rollbackRoot 'keyferry.exe') $installedController $hadController
-        Restore-InstalledFile (Join-Path $rollbackRoot 'keyferryd.exe') $installedDaemon $hadDaemon
-        Restore-InstalledFile (Join-Path $rollbackRoot 'keyferry-pairing.exe') $installedPairing $hadPairing
-        Restore-InstalledFile (Join-Path $rollbackRoot 'keyctl.exe') $installedCli $hadCli
-        Restore-InstalledFile (Join-Path $rollbackRoot 'Keyferry.lnk') $shortcutPath $hadShortcut
-        if (Test-Path -LiteralPath $installedInstallation) {
-            $resolvedInstallation = (Resolve-Path -LiteralPath $installedInstallation).Path
-            if ($resolvedInstallation -ine $installedInstallation -or
-                (Split-Path -Parent $resolvedInstallation) -ine $stateRoot) {
-                throw 'Refusing to remove an unexpected installation-identity directory.'
+    try {
+        if ($applyStarted -and -not $applySucceeded) {
+            Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+                Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
             }
-            Remove-Item -LiteralPath $resolvedInstallation -Recurse -Force
-        }
-        if ($hadInstallation) {
-            Copy-Item -LiteralPath (Join-Path $rollbackRoot 'installation') `
-                -Destination $installedInstallation -Recurse
-        }
-        if ($null -ne $desktopTaskBefore) {
-            Register-ScheduledTask -TaskName $taskName -Xml $desktopTaskXml -Force | Out-Null
-            if ($desktopTaskWasRunning) {
-                Start-ScheduledTask -TaskName $taskName
+            Stop-InstalledProcess -Name 'keyferryd' -ExactPath $installedDaemon
+            Stop-InstalledProcess -Name 'keyferry' -ExactPath $installedController
+            Restore-InstalledFile (Join-Path $rollbackRoot 'keyferry.exe') $installedController $hadController
+            Restore-InstalledFile (Join-Path $rollbackRoot 'keyferryd.exe') $installedDaemon $hadDaemon
+            Restore-InstalledFile (Join-Path $rollbackRoot 'keyferry-pairing.exe') $installedPairing $hadPairing
+            Restore-InstalledFile (Join-Path $rollbackRoot 'keyctl.exe') $installedCli $hadCli
+            Restore-InstalledFile (Join-Path $rollbackRoot 'Keyferry.lnk') $shortcutPath $hadShortcut
+            if (Test-Path -LiteralPath $installedInstallation) {
+                $resolvedInstallation = (Resolve-Path -LiteralPath $installedInstallation).Path
+                if ($resolvedInstallation -ine $installedInstallation -or
+                    (Split-Path -Parent $resolvedInstallation) -ine $stateRoot) {
+                    throw 'Refusing to remove an unexpected installation-identity directory.'
+                }
+                Remove-Item -LiteralPath $resolvedInstallation -Recurse -Force
             }
+            if ($hadInstallation) {
+                Copy-Item -LiteralPath (Join-Path $rollbackRoot 'installation') `
+                    -Destination $installedInstallation -Recurse
+            }
+            if ($null -ne $desktopTaskBefore) {
+                Register-ScheduledTask -TaskName $taskName -Xml $desktopTaskXml -Force | Out-Null
+                if ($desktopTaskWasRunning) {
+                    Start-ScheduledTask -TaskName $taskName
+                }
+            }
+            if ($restoreLegacyTask) {
+                Start-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue
+            }
+            # Owner-only protection stays in place: it only removes access, and restoring a
+            # wider root ACL would let protected files inherit it.
         }
-        if ($restoreLegacyTask) {
-            Start-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue
+        if ($null -ne $rollbackRoot -and (Test-Path -LiteralPath $rollbackRoot)) {
+            $resolvedRollback = (Resolve-Path -LiteralPath $rollbackRoot).Path
+            if ((Split-Path -Parent $resolvedRollback) -ine ([IO.Path]::GetTempPath()).TrimEnd('\')) {
+                throw 'Refusing to remove an unexpected installer rollback directory.'
+            }
+            Remove-Item -LiteralPath $resolvedRollback -Recurse -Force
         }
-        # Owner-only protection stays in place: it only removes access, and restoring a
-        # wider root ACL would let protected files inherit it.
-    }
-    if ($null -ne $rollbackRoot -and (Test-Path -LiteralPath $rollbackRoot)) {
-        $resolvedRollback = (Resolve-Path -LiteralPath $rollbackRoot).Path
-        if ((Split-Path -Parent $resolvedRollback) -ine ([IO.Path]::GetTempPath()).TrimEnd('\')) {
-            throw 'Refusing to remove an unexpected installer rollback directory.'
-        }
-        Remove-Item -LiteralPath $resolvedRollback -Recurse -Force
+    } finally {
+        if ($ownsInstallMutex) { $installMutex.ReleaseMutex() }
+        if ($null -ne $installMutex) { $installMutex.Dispose() }
     }
 }

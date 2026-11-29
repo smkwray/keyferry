@@ -1385,6 +1385,9 @@ fn grant_device_to_installation(
         device_id,
     )
     .map_err(|_| "owner-kit authentication, device grant, or installation match failed")?;
+    if fs::symlink_metadata(output).is_ok() {
+        return Err("expanded installation output already exists");
+    }
     publish_installation_generation(output, &expanded, |staged| {
         validate_installation_upgrade(existing_path, staged)
     })
