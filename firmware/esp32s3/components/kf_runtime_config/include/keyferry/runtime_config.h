@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 
 #include "keyferry/config_storage.h"
 #include "keyferry/roaming_storage.h"
@@ -86,10 +87,11 @@ BootStatus ResolveBootConfig(
 // An absent recovery anchor is the only state allowed to consult the legacy
 // slots or private bootstrap. Once an anchor exists, malformed, pending, or
 // mismatched v2 state stays maintenance-only and can never resurrect legacy
-// operational trust.
+// operational trust. A storage-provisioned build supplies no compiled identity
+// and requires an active anchor to select the device.
 BootStatus ResolveOperationalBoot(
     config::SlotStorage& slots, config::RecoveryAnchorStorage& anchors,
-    const std::array<std::uint8_t, 16>& expected_device_id,
+    const std::optional<config::RecoveryDeviceId>& expected_device_id,
     const transport::RuntimeConfig& private_bootstrap,
     config::RoamingPolicyCrypto& crypto, OperationalBootContext* context,
     transport::RuntimeConfig* output, config::Selection* selection);

@@ -2823,6 +2823,7 @@ name = "keyferry-pairing"
 version = "0.0.0"
 dependencies = [
  "argon2",
+ "crc32fast",
  "getrandom 0.4.3",
  "hmac",
  "keyferry-core",

@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import struct
@@ -16,9 +17,10 @@ from zlib import crc32
 from scripts.check_x4c_partitions import FLASH_SIZE, REFERENCE, SECTOR_SIZE, TABLE_SIZE, check, encode
 from scripts.x4c_package import assemble, read_package, sha256
 from scripts.x4c_plan import (
-    CARVED_END, CARVED_START, CLEAR_FUSES, PARTS, PRIVATE_PARTS, STOCK_TABLE, TABLE_OFFSET,
-    Write, install_plan, preserved_hashes, protect_reader, restore_plans,
-    validate_stock, verify_backup,
+    BOARD_ID, CARVED_END, CARVED_START, CLEAR_FUSES, PARTS, PRIVATE_PARTS, STOCK_TABLE, TABLE_OFFSET,
+    Write, check_provisioning_metadata, install_plan, load_provisioning, parse_metadata,
+    prepare_provisioning, preserved_hashes, private_path, protect_reader, read_first_session,
+    recovery_anchor, restore_plans, validate_stock, verify_backup,
 )
 
 HEADER = {"chip_id": 9, "flash_mode": 2, "flash_speed_code": 15, "flash_size_code": 4,
@@ -169,6 +171,136 @@ class PackageTest(unittest.TestCase):
                            ("loader", LOADER.ljust(TABLE_OFFSET + 1, b"\xff"))):
             with self.subTest(role=role), self.assertRaises(ValueError):
                 install_plan(BLOBS | {role: data})
+
+    def test_provisioning_refuses_malformed_receipt_and_wrong_board(self):
+        stock = fixture()
+        cases = (
+            ("identity", None),
+            ("security", {"rom_security_info": []}),
+            ("board_compatibility_id", 4),
+            ("board_compatibility_id", "5"),
+            ("dumps", []),
+        )
+        for name, value in cases:
+            with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                verify_backup(receipt_for(stock) | {name: value}, stock, stock)
+        for raw in (b'{"a":1,"a":2}', b'{', b'[]', b'\xff', b'[' * 2048):
+            with self.subTest(length=len(raw)), self.assertRaises(ValueError):
+                parse_metadata(raw)
+
+    def test_provisioning_cannot_request_efuses_or_substitute_regions(self):
+        receipt_digest = "ab" * 32
+        metadata = {"schema": "keyferry.x4c-provisioning.v1",
+                    "device_id": "00000000-0000-0000-0000-000000000001",
+                    "board_compatibility_id": BOARD_ID, "first_session_sha256": receipt_digest,
+                    "efuse_operations": []}
+        self.assertEqual(check_provisioning_metadata(metadata, receipt_digest), bytes(15) + b'\1')
+        for field in ("secure-boot", "flash-encryption", "hmac-key"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check_provisioning_metadata(metadata | {"efuse_operations": [field]}, receipt_digest)
+        for region in ("app0", "app1", "nvs", "otadata", "spiffs"):
+            with self.subTest(region=region), self.assertRaisesRegex(ValueError, "extents"):
+                install_plan(BLOBS, {region: b'x' * PARTS[region][1]})
+        capacity = {name: b'\xff' * PARTS[name][1] for name in PRIVATE_PARTS}
+        with self.assertRaisesRegex(ValueError, "extents"):
+            install_plan(BLOBS, capacity | {"kf_cfg_a": capacity["kf_cfg_a"] + b'x'})
+        with self.assertRaisesRegex(ValueError, "unsafe"):
+            protect_reader((
+                Write("kf_cfg_a", PARTS["kf_cfg_a"][0], capacity["kf_cfg_a"] + b'x'),
+                Write("kf_cfg_b", PARTS["kf_cfg_b"][0], capacity["kf_cfg_b"]),
+            ))
+
+    @unittest.skipUnless(os.environ.get("KEYFERRY_X4C_PAIRING"), "requires X4 provisioning tools")
+    def test_prepare_provision_plan_restore_and_revoke(self):
+        root = Path(__file__).resolve().parents[1]
+        build = root / "build"
+        build.mkdir(exist_ok=True)
+        pairing = Path(os.environ["KEYFERRY_X4C_PAIRING"])
+        idf_python = Path(os.environ["KEYFERRY_X4_IDF_PYTHON"])
+        with tempfile.TemporaryDirectory(prefix="x4c-provision-", dir=build) as name:
+            private = Path(name)
+            old = fixture(1)
+            receipt_path = private / "receipt.json"
+            receipt = receipt_for(old) | {"board_compatibility_id": BOARD_ID}
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            for dump in ("stock-a.bin", "stock-b.bin"):
+                (private / dump).write_bytes(old)
+            pending = private / "prepared"
+            # Malformed or cross-board inputs stop before the mint.
+            receipt_path.write_text(json.dumps(receipt | {"board_compatibility_id": 4}))
+            with self.assertRaisesRegex(ValueError, "wrong board"):
+                prepare_provisioning(receipt_path, pending, pairing, idf_python, root)
+            self.assertFalse(pending.exists())
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "private workspace"):
+                private_path(root / "tests/should-not-exist", root)
+            prepare_provisioning(receipt_path, pending, pairing, idf_python, root)
+            _, stock, _, receipt_sha256 = read_first_session(receipt_path)
+            self.assertTrue(stock == old)
+            metadata = json.loads((pending / "provisioning.json").read_bytes())
+            self.assertEqual(metadata["efuse_operations"], [])
+            images = load_provisioning(pending, receipt_sha256, root)
+            receipt_path.write_text(json.dumps(receipt | {"utc": "synthetic-different-session"}))
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                load_provisioning(pending, read_first_session(receipt_path)[-1], root)
+            slot = pending / "kf_cfg_a.bin"
+            original = slot.read_bytes()
+            slot.write_bytes(original[:-1] + b'x')
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                load_provisioning(pending, receipt_sha256, root)
+            slot.write_bytes(original)
+
+            operations = install_plan(BLOBS, images)
+            self.assertEqual({op.name for op in operations} - {"keyferry", "loader", "table"}, set(PRIVATE_PARTS))
+            for op in operations:
+                if op.name in PRIVATE_PARTS:
+                    self.assertFalse(op.erase_only)
+                    self.assertEqual((op.offset, op.erase_length), PARTS[op.name])
+                    self.assertGreaterEqual(op.offset, 0xFB0000)
+                    self.assertLessEqual(op.offset + op.erase_length, 0xFF0000)
+            installed = apply(stock, operations)
+            self.assertEqual(preserved_hashes(installed), preserved_hashes(stock))
+            for part, image in images.items():
+                offset, length = PARTS[part]
+                self.assertTrue(installed[offset:offset + length] == image)
+            decommission, full, partial = restore_plans(stock)
+            self.assertTrue(apply(installed, (decommission, *partial)) == stock)
+            self.assertTrue(apply(installed, (full,)) == stock)
+
+            anchor = private / "anchor.bin"
+            anchor.write_bytes(recovery_anchor(images["kf_nvs"]))
+            subprocess.run([os.environ["KEYFERRY_X4C_RUNTIME_TEST"], slot, anchor], check=True)
+
+            existing = pending / "prepare/installation"
+            revoked = private / "revoked"
+            x4 = metadata["device_id"]
+            command = [pairing, "revoke-device-from-installation", "--device", x4,
+                       "--installation", existing, "--output", revoked]
+            subprocess.run(command, capture_output=True, check=True)
+            before = json.loads((existing / "installation-v3.json").read_bytes())
+            after = json.loads((revoked / "installation-v3.json").read_bytes())
+            self.assertEqual(len(before["devices"]), 2)
+            device = next(item for item in before["devices"] if item["device_id_hex"] != x4.replace("-", ""))
+            self.assertEqual(after, before | {"devices": [device]})
+            remaining = Path("devices") / device["device_id_hex"]
+            for file in (existing / remaining).iterdir():
+                self.assertTrue(file.read_bytes() == (revoked / remaining / file.name).read_bytes())
+            self.assertFalse((revoked / "devices" / x4.replace("-", "")).exists())
+            for invalid in (
+                command[:-1] + [existing],
+                [pairing, "validate-installation-upgrade", "--existing", existing, "--candidate", revoked],
+                [pairing, "validate-installation-revocation", "--existing", existing,
+                 "--candidate", revoked, "--device", "00000000-0000-0000-0000-000000000001"],
+            ):
+                self.assertNotEqual(subprocess.run(invalid, capture_output=True).returncode, 0)
+            subprocess.run(
+                ["cargo", "test", "--locked", "--offline", "--target-dir", os.environ["KEYFERRY_X4C_CARGO_TARGET"],
+                 "-p", "keyferryd", "--lib", "tls::tests::revoked_x4_grant_cannot_authenticate_and_other_stick_still_works",
+                 "--", "--ignored", "--exact"],
+                env=os.environ | {"KEYFERRY_X4C_BEFORE": str(existing),
+                                  "KEYFERRY_X4C_AFTER": str(revoked), "KEYFERRY_X4C_DEVICE": x4},
+                check=True,
+            )
 
     def test_only_allowed_writes_and_sector_erase_ranges(self):
         writes = install_plan(BLOBS)

@@ -62,6 +62,7 @@
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
 
 #include "device/dcd.h"
 #include "device/usbd_pvt.h"
@@ -92,10 +93,20 @@ constexpr char kTag[] = "keyferry_hil";
 #if defined(KEYFERRY_BOARD_EINK)
 constexpr bool kX4Classic = true;
 constexpr const char* kStorePartition = keyferry::x4::kNvsLabel;
-static_assert(!keyferry::hil_private::kEnabled, "X4 Classic is a zero-authority build");
+static_assert(!keyferry::hil_private::kEnabled, "X4 Classic cannot embed private authority");
+#if defined(CONFIG_SECURE_BOOT) || defined(CONFIG_SECURE_FLASH_ENC_ENABLED) || \
+    defined(CONFIG_NVS_ENCRYPTION) || defined(CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC)
+#error "X4 Classic uses clear private storage and cannot enable security eFuses"
+#endif
 #else
 constexpr bool kX4Classic = false;
 constexpr const char* kStorePartition = "nvs";
+#endif
+#if defined(KEYFERRY_X4_STORAGE_PROVISIONING)
+constexpr bool kX4StorageProvisioning = true;
+static_assert(kX4Classic, "Private partition provisioning is X4 Classic only");
+#else
+constexpr bool kX4StorageProvisioning = false;
 #endif
 
 bool SupportsOutputMode(const keyferry::protocol::OutputMode mode) {
@@ -2136,7 +2147,9 @@ keyferry::runtime_config::BootStatus ResolveBootConfig(
   }
   return keyferry::runtime_config::ResolveOperationalBoot(
       context->storage, context->anchor_storage,
-      keyferry::hil_private::kDeviceId, BuildPrivateBootstrapConfig(),
+      kX4StorageProvisioning ? std::nullopt :
+          std::optional{keyferry::hil_private::kDeviceId},
+      BuildPrivateBootstrapConfig(),
       context->roaming_crypto, &context->boot, output, selection);
 }
 
@@ -3093,8 +3106,8 @@ extern "C" void app_main() {
   const bool roaming_authority =
       keyferry::config::ValidateRecoveryAnchor(
           config_context.boot.roaming.anchor) &&
-      config_context.boot.roaming.anchor.device_id ==
-          keyferry::hil_private::kDeviceId;
+      (kX4StorageProvisioning ||
+       config_context.boot.roaming.anchor.device_id == keyferry::hil_private::kDeviceId);
   const bool stored_authority =
       selection.state == keyferry::config::ConfigState::kReady &&
       boot_status == keyferry::runtime_config::BootStatus::kStored &&
@@ -3134,7 +3147,8 @@ extern "C" void app_main() {
     provisioning_policy.state =
         keyferry::provisioning::PolicyState::kStorageError;
   }
-  BuildSerialDescriptor(keyferry::hil_private::kDeviceId);
+  BuildSerialDescriptor(kX4StorageProvisioning ? provisioning_device_id
+                                              : keyferry::hil_private::kDeviceId);
   static keyferry::provisioning::IdfProvisioningEffects provisioning_effects(
       config_context.storage, config_context.boot.legacy_workspace,
       config_context.anchor_storage, config_context.roaming_crypto,

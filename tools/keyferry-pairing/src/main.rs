@@ -438,6 +438,12 @@ fn run(
                 .map_err(|_| "could not write status")
         }
         Some("prepare-stick")
+            if args.len() == 5 && args[1] == "--x4-dry-run" && args[3] == "--output" =>
+        {
+            let receipt = parse_hex::<32>(&args[2], "invalid X4 first-session digest")?;
+            prepare_x4_dry_run(receipt, Path::new(&args[4]))
+        }
+        Some("prepare-stick")
             if args.len() == 9
                 && args[1] == "--owner-kit"
                 && args[3] == "--installation"
@@ -447,7 +453,7 @@ fn run(
             prepare_stick(
                 Path::new(&args[2]),
                 Path::new(&args[4]),
-                Path::new(&args[6]),
+                StickPreparation::Bootstrap(Path::new(&args[6])),
                 Path::new(&args[8]),
                 input,
             )
@@ -522,7 +528,7 @@ fn run(
         }
         Some("--help" | "-h" | "help") => writeln!(
             output,
-            "keyferry-pairing [--bundle PATH] COMMAND\n  create --host-address IP --host-port PORT\n  set-wifi [--replace]  (reads one JSON object from stdin)\n  initialize-recovery\n  validate\n  materialize  (output directory from KEYFERRY_PAIRING_OUTPUT_DIR)\n  status\n  provision\n  migrate-roaming --owner-kit PATH  (reads a passphrase on stdin)\n  update-roaming --owner-kit PATH [--device UUID] --policy PATH  (reads a passphrase on stdin)\n  recover-initial-roaming-policy --owner-kit PATH [--device UUID] --output PATH  (reads a passphrase on stdin)\n  save-roaming-policy --output PATH [--replace]  (reads complete policy JSON)\n  create-owner-kit --output PATH  (reads and confirms a passphrase on stdin)\n  add-owner-device --owner-kit PATH  (reads a passphrase; adds one generated authority)\n  list-owner-devices --owner-kit PATH  (reads a passphrase; returns device identifiers only)\n  issue-installation --owner-kit PATH [--device UUID] --output DIRECTORY  (reads a passphrase on stdin)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --output DIR  (one stdin passphrase; offline mint+grant+header)\n  grant-device-to-installation --owner-kit PATH --device UUID --installation DIR --output DIR\n  materialize-device-bootstrap --owner-kit PATH --device UUID --installation DIR --network-bundle DIR --output DIR\n  change-owner-kit-passphrase --owner-kit PATH  (reads current, new, confirmation)\n  validate-installation --input DIRECTORY\n  revoke-device-from-installation --device UUID --installation DIR --output DIR\n  validate-installation-revocation --existing DIR --candidate DIR --device UUID\n  validate-installation-upgrade --existing DIR --candidate DIR\n  export-gateway-credential --bundle PATH --port PORT --remote-token-file PATH --output PATH\n  validate-gateway-credential --input PATH\n  install-gateway-credential --input PATH\n  local-status --owner-kit PATH  (reads one passphrase; daemon/network independent)\n  local-status --owner-kit PATH --device UUID  (required for multi-device kits)\n  local-probe --owner-kit PATH [--device UUID] [--samples N]  (read-only USB probe metadata; passphrase from stdin)\n  local-recover --owner-kit PATH ACTION  (restart-network|forget-bluetooth|cancel-enrollment|usb-hid|ble-hid|reboot)\n  local-recover --owner-kit PATH --device UUID ACTION  (required for multi-device kits)\n  bootstrap-status --private-header PATH  (read-only exact-device policy status)\n  bootstrap-roaming --private-header PATH --installation DIR --network-bundle DIR --journal-dir DIR\n  local-status-bootstrap --private-header PATH\n  local-recover-bootstrap --private-header PATH ACTION"
+            "keyferry-pairing [--bundle PATH] COMMAND\n  create --host-address IP --host-port PORT\n  set-wifi [--replace]  (reads one JSON object from stdin)\n  initialize-recovery\n  validate\n  materialize  (output directory from KEYFERRY_PAIRING_OUTPUT_DIR)\n  status\n  provision\n  migrate-roaming --owner-kit PATH  (reads a passphrase on stdin)\n  update-roaming --owner-kit PATH [--device UUID] --policy PATH  (reads a passphrase on stdin)\n  recover-initial-roaming-policy --owner-kit PATH [--device UUID] --output PATH  (reads a passphrase on stdin)\n  save-roaming-policy --output PATH [--replace]  (reads complete policy JSON)\n  create-owner-kit --output PATH  (reads and confirms a passphrase on stdin)\n  add-owner-device --owner-kit PATH  (reads a passphrase; adds one generated authority)\n  list-owner-devices --owner-kit PATH  (reads a passphrase; returns device identifiers only)\n  issue-installation --owner-kit PATH [--device UUID] --output DIRECTORY  (reads a passphrase on stdin)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --output DIR  (one stdin passphrase; offline mint+grant+header)\n  prepare-stick --x4-dry-run FIRST_SESSION_SHA256 --output DIR  (synthetic offline storage; no hardware)\n  grant-device-to-installation --owner-kit PATH --device UUID --installation DIR --output DIR\n  materialize-device-bootstrap --owner-kit PATH --device UUID --installation DIR --network-bundle DIR --output DIR\n  change-owner-kit-passphrase --owner-kit PATH  (reads current, new, confirmation)\n  validate-installation --input DIRECTORY\n  revoke-device-from-installation --device UUID --installation DIR --output DIR\n  validate-installation-revocation --existing DIR --candidate DIR --device UUID\n  validate-installation-upgrade --existing DIR --candidate DIR\n  export-gateway-credential --bundle PATH --port PORT --remote-token-file PATH --output PATH\n  validate-gateway-credential --input PATH\n  install-gateway-credential --input PATH\n  local-status --owner-kit PATH  (reads one passphrase; daemon/network independent)\n  local-status --owner-kit PATH --device UUID  (required for multi-device kits)\n  local-probe --owner-kit PATH [--device UUID] [--samples N]  (read-only USB probe metadata; passphrase from stdin)\n  local-recover --owner-kit PATH ACTION  (restart-network|forget-bluetooth|cancel-enrollment|usb-hid|ble-hid|reboot)\n  local-recover --owner-kit PATH --device UUID ACTION  (required for multi-device kits)\n  bootstrap-status --private-header PATH  (read-only exact-device policy status)\n  bootstrap-roaming --private-header PATH --installation DIR --network-bundle DIR --journal-dir DIR\n  local-status-bootstrap --private-header PATH\n  local-recover-bootstrap --private-header PATH ACTION"
         )
         .map_err(|_| "could not write help"),
         _ => Err("use --help for the supported commands"),
@@ -1447,10 +1453,15 @@ fn publish_installation_generation(
 
 /// One stdin delivery, existing mint/grant/header producers, no hardware access.
 /// A partial directory is an explicit recovery stop, never a second mint.
+enum StickPreparation<'a> {
+    Bootstrap(&'a Path),
+    X4DryRun([u8; 32]),
+}
+
 fn prepare_stick(
     owner_kit_path: &Path,
     installation: &Path,
-    network: &Path,
+    format: StickPreparation<'_>,
     destination: &Path,
     input: &mut dyn Read,
 ) -> Result<(), &'static str> {
@@ -1480,7 +1491,7 @@ fn prepare_stick(
         // for reconciliation after interruption. Never recover by generating a UUID.
         let changed = read_bounded(&staged_kit, OWNER_KIT_MAX_BYTES)
             .map_err(|_| "staged owner kit is invalid")?;
-        let transaction = serde_json::json!({
+        let mut transaction = serde_json::json!({
             "schema": "keyferry.stick-preparation.v1",
             "device_id": format_uuid(&device),
             "owner_kit_before_sha256": hex(&Sha256::digest(&original)),
@@ -1498,15 +1509,33 @@ fn prepare_stick(
             &expanded,
             &mut secret_line.as_slice(),
         )?;
-        materialize_device_bootstrap(
-            &staged_kit,
-            device,
-            &expanded,
-            network,
-            &destination.join("bootstrap"),
-            &mut secret_line.as_slice(),
-            &mut io::sink(),
-        )?;
+        match format {
+            StickPreparation::Bootstrap(network) => materialize_device_bootstrap(
+                &staged_kit,
+                device,
+                &expanded,
+                network,
+                &destination.join("bootstrap"),
+                &mut secret_line.as_slice(),
+                &mut io::sink(),
+            )?,
+            StickPreparation::X4DryRun(receipt) => {
+                provisioning_host::write_x4_dry_run_storage(
+                    &staged_kit,
+                    passphrases[0].as_slice(),
+                    device,
+                    receipt,
+                    destination,
+                )?;
+                transaction = serde_json::json!({
+                    "schema": "keyferry.x4c-provisioning.v1",
+                    "board_compatibility_id": keyferry_protocol::firmware_identity::BOARD_X4_CLASSIC,
+                    "device_id": format_uuid(&device),
+                    "first_session_sha256": hex(&receipt),
+                    "efuse_operations": [],
+                });
+            }
+        }
         if read_bounded(owner_kit_path, OWNER_KIT_MAX_BYTES)? != original {
             return Err("owner kit changed during preparation");
         }
@@ -1518,6 +1547,56 @@ fn prepare_stick(
     })();
     let unlocked = remove_private_durable(&lock);
     result.and(unlocked)
+}
+
+fn prepare_x4_dry_run(receipt: [u8; 32], destination: &Path) -> Result<(), &'static str> {
+    let cwd = fs::canonicalize(".").map_err(|_| "cannot resolve workspace")?;
+    let parent = destination
+        .parent()
+        .and_then(|path| fs::canonicalize(path).ok())
+        .ok_or("X4 output parent must exist")?;
+    if ![
+        cwd.join("build"),
+        cwd.join("hardware").join("evidence").join("private"),
+    ]
+    .iter()
+    .any(|root| parent.starts_with(root))
+        || receipt == [0; 32]
+    {
+        return Err("X4 dry-run output requires a private workspace path and receipt digest");
+    }
+    fs::create_dir(destination).map_err(|_| "X4 dry-run output must be a new directory")?;
+    create_private_dir(destination)?;
+    // The dry run creates its own owner, unrelated stick and controller. There
+    // are no caller-supplied credentials and no installed authority is changed.
+    let fixture = destination.join("fixture");
+    create_private_dir(&fixture)?;
+    let owner_kit_path = fixture.join("owner-kit.json");
+    let installation = fixture.join("installation");
+    let passphrase = Zeroizing::new(hex(&random_array::<32>()?).into_bytes());
+    let secret_line = Zeroizing::new([passphrase.as_slice(), b"\n"].concat());
+    let kit = owner_kit::create(
+        random_array()?,
+        random_array()?,
+        &passphrase,
+        random_array()?,
+        random_array()?,
+        random_array()?,
+    )
+    .map_err(|_| "could not create synthetic owner kit")?;
+    write_new_owner_only(&owner_kit_path, &kit)?;
+    issue_installation(&owner_kit_path, &installation, &mut secret_line.as_slice())?;
+    let prepared = destination.join("prepare");
+    prepare_stick(
+        &owner_kit_path,
+        &installation,
+        StickPreparation::X4DryRun(receipt),
+        &prepared,
+        &mut secret_line.as_slice(),
+    )?;
+    remove_private_durable(&prepared.join("owner-kit.staged.json"))?;
+    remove_private_durable(&prepared.join("transaction.json"))?;
+    fs::remove_dir_all(fixture).map_err(|_| "could not remove synthetic source material")
 }
 
 #[cfg(windows)]

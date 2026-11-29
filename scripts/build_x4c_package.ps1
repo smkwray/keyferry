@@ -1,5 +1,6 @@
 param(
     [string]$ToolchainRoot = (Split-Path -Parent $PSScriptRoot),
+    [switch]$ProvisioningDryRun,
     [ValidateSet('app', 'loader')][string]$Stage,
     [string]$Scratch
 )
@@ -29,6 +30,7 @@ try {
         $stageDir = Join-Path $Scratch $Stage
         $options = @('--no-ccache', '-B', $stageDir, '-DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON')
         if ($Stage -eq 'app') {
+            if ($ProvisioningDryRun) { $options += '-DKEYFERRY_X4_STORAGE_PROVISIONING=ON' }
             idf.py @options -C firmware/esp32s3/hil_endpoint '-DIDF_TARGET=esp32s3' `
                 "-DSDKCONFIG=$stageDir/sdkconfig" '-DKEYFERRY_BOARD=x4_classic' app partition-table
         } else {
@@ -56,7 +58,9 @@ try {
     New-Item -ItemType Directory -Path $scratchDir | Out-Null
     try {
         foreach ($part in 'app', 'loader') {
-            pwsh -NoProfile -File $PSCommandPath -ToolchainRoot $ToolchainRoot -Stage $part -Scratch $scratchDir
+            $stageArgs = @('-ToolchainRoot', $ToolchainRoot, '-Stage', $part, '-Scratch', $scratchDir)
+            if ($ProvisioningDryRun) { $stageArgs += '-ProvisioningDryRun' }
+            pwsh -NoProfile -File $PSCommandPath @stageArgs
         }
         $publish = Join-Path $scratchDir 'package'
         New-Item -ItemType Directory -Path $publish | Out-Null
@@ -64,7 +68,8 @@ try {
         if ((git rev-parse HEAD).Trim() -ne $commit -or (git status --porcelain --untracked-files=normal)) {
             throw 'Checkout changed during the build.'
         }
-        $parent = Join-Path $build 'x4c-package'
+        $kind = if ($ProvisioningDryRun) { 'x4c-provisioning-package' } else { 'x4c-package' }
+        $parent = Join-Path $build $kind
         New-Item -ItemType Directory -Force -Path $parent | Out-Null
         $output = Join-Path $parent $commit
         try {

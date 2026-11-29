@@ -40,7 +40,7 @@ def run(
         raise SystemExit(exc.returncode) from exc
 
 
-def run_cpp_check(compiler: str) -> None:
+def run_cpp_check(compiler: str, *, only=None, inspect_executable=None) -> None:
     with tempfile.TemporaryDirectory(prefix="keyferry-check-") as raw_tmp:
         tmp = Path(raw_tmp)
         checks = [
@@ -493,48 +493,51 @@ def run_cpp_check(compiler: str) -> None:
              transport / "test/esp_transport_test.cpp"],
         ))
         msvc = Path(compiler).name.lower() in {"cl", "cl.exe"}
-        # USB Drive: production drive.cpp on the pinned ESP-IDF's own FatFs (C sources, built
-        # without warnings as errors); only the platform headers are substituted.
-        idf = Path(os.environ.get("IDF_PATH") or ROOT / ".tools/esp-idf-v6.0.3")
-        version = idf / "version.txt"
-        if not version.is_file() or version.read_text(encoding="utf-8").strip() != "v6.0.3":
-            print(f"ERROR: handheld-drive-test needs the pinned ESP-IDF v6.0.3 at {idf} "
-                  "(run the project toolchain setup, or set IDF_PATH)", file=sys.stderr)
-            raise SystemExit(1)
-        fatfs = idf / "components/fatfs"
-        handheld = ROOT / "firmware/esp32s3/handheld/kf_handheld"
-        drive_shims = tmp / "idf-drive"
-        headers = ["bsp/esp-bsp.h", "esp_err.h", "esp_heap_caps.h", "esp_log.h", "esp_timer.h",
-                   "freertos/FreeRTOS.h", "freertos/semphr.h", "freertos/task.h",
-                   "sd_protocol_types.h", "sdkconfig.h", "sdmmc_cmd.h", "tusb.h"]
-        if sys.platform == "win32":
-            headers.append("windows.h")  # ff.h takes its integer types from it there
-        if msvc:
-            headers += ["strings.h", "sys/param.h", "sys/time.h"]
-        for header in headers:
-            path = drive_shims / header
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('#include "drive_test_stubs.h"\n', encoding="utf-8")
-        checks.append((
-            "handheld-drive-test",
-            [drive_shims, handheld / "test", handheld / "src", fatfs / "diskio", fatfs / "src"],
-            [fatfs / "src/ff.c", fatfs / "src/ffunicode.c", fatfs / "diskio/diskio.c",
-             fatfs / "port/freertos/ffsystem.c", handheld / "src/drive.cpp",
-             handheld / "test/drive_test.cpp"],
-        ))
-        # Messages: production messages.cpp over a simulated USB serial port.
-        messages_shims = tmp / "idf-messages"
-        for header in ("device/usbd_pvt.h", "esp_heap_caps.h", "esp_log.h", "esp_timer.h",
-                       "freertos/FreeRTOS.h", "freertos/semphr.h", "tinyusb_cdc_acm.h", "tusb.h"):
-            path = messages_shims / header
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('#include "messages_test_stubs.h"\n', encoding="utf-8")
-        checks.append((
-            "handheld-messages-test",
-            [messages_shims, handheld / "test", handheld / "src"],
-            [handheld / "src/messages.cpp", handheld / "test/messages_test.cpp"],
-        ))
+        if only is None:
+            # USB Drive: production drive.cpp on the pinned ESP-IDF's own FatFs (C sources, built
+            # without warnings as errors); only the platform headers are substituted.
+            idf = Path(os.environ.get("IDF_PATH") or ROOT / ".tools/esp-idf-v6.0.3")
+            version = idf / "version.txt"
+            if not version.is_file() or version.read_text(encoding="utf-8").strip() != "v6.0.3":
+                print(f"ERROR: handheld-drive-test needs the pinned ESP-IDF v6.0.3 at {idf} "
+                      "(run the project toolchain setup, or set IDF_PATH)", file=sys.stderr)
+                raise SystemExit(1)
+            fatfs = idf / "components/fatfs"
+            handheld = ROOT / "firmware/esp32s3/handheld/kf_handheld"
+            drive_shims = tmp / "idf-drive"
+            headers = ["bsp/esp-bsp.h", "esp_err.h", "esp_heap_caps.h", "esp_log.h", "esp_timer.h",
+                       "freertos/FreeRTOS.h", "freertos/semphr.h", "freertos/task.h",
+                       "sd_protocol_types.h", "sdkconfig.h", "sdmmc_cmd.h", "tusb.h"]
+            if sys.platform == "win32":
+                headers.append("windows.h")  # ff.h takes its integer types from it there
+            if msvc:
+                headers += ["strings.h", "sys/param.h", "sys/time.h"]
+            for header in headers:
+                path = drive_shims / header
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('#include "drive_test_stubs.h"\n', encoding="utf-8")
+            checks.append((
+                "handheld-drive-test",
+                [drive_shims, handheld / "test", handheld / "src", fatfs / "diskio", fatfs / "src"],
+                [fatfs / "src/ff.c", fatfs / "src/ffunicode.c", fatfs / "diskio/diskio.c",
+                 fatfs / "port/freertos/ffsystem.c", handheld / "src/drive.cpp",
+                 handheld / "test/drive_test.cpp"],
+            ))
+            # Messages: production messages.cpp over a simulated USB serial port.
+            messages_shims = tmp / "idf-messages"
+            for header in ("device/usbd_pvt.h", "esp_heap_caps.h", "esp_log.h", "esp_timer.h",
+                           "freertos/FreeRTOS.h", "freertos/semphr.h", "tinyusb_cdc_acm.h", "tusb.h"):
+                path = messages_shims / header
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('#include "messages_test_stubs.h"\n', encoding="utf-8")
+            checks.append((
+                "handheld-messages-test",
+                [messages_shims, handheld / "test", handheld / "src"],
+                [handheld / "src/messages.cpp", handheld / "test/messages_test.cpp"],
+            ))
         for name, includes, sources in checks:
+            if only is not None and name != only:
+                continue
             executable = tmp / (f"{name}.exe" if sys.platform == "win32" else name)
             if msvc:
                 objects = []
@@ -592,9 +595,11 @@ def run_cpp_check(compiler: str) -> None:
                 identity_vector = ROOT / "protocol/vectors/14-x4-classic-firmware-identity.json"
                 arguments.append(json.loads(identity_vector.read_text(encoding="utf-8"))["wire_hex"])
             run(arguments, cwd=tmp)
+            if inspect_executable is not None:
+                inspect_executable(executable)
 
 
-def run_x4c_check(compiler: str | None, *, require_sdk: bool = False) -> None:
+def run_x4c_check(compiler: str | None, *, require_sdk: bool = False, provisioning: bool = False) -> None:
     tests = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_x4c*.py"]
     if not compiler:
         print("SKIP: no compiler found for the X4 Classic boot selector")
@@ -614,7 +619,21 @@ def run_x4c_check(compiler: str | None, *, require_sdk: bool = False) -> None:
                        *sources, "-o", str(executable)]
         run(command, cwd=tmp)
         run([str(executable)], cwd=tmp)
-        run(tests, env=os.environ | {"KEYFERRY_X4C_SELECTOR": str(executable)})
+        env = os.environ | {"KEYFERRY_X4C_SELECTOR": str(executable)}
+        if provisioning:
+            if not os.environ.get("KEYFERRY_X4_IDF_PYTHON"):
+                raise SystemExit("X4 provisioning requires KEYFERRY_X4_IDF_PYTHON from pinned IDF 6.0.3")
+            target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+            cargo = ["cargo", "--locked", "--offline", "--jobs", str(BUILD_JOBS),
+                     "--target-dir", str(target)]
+            run([cargo[0], "build", *cargo[1:], "-p", "keyferry-pairing"])
+            suffix = ".exe" if sys.platform == "win32" else ""
+            env |= {"KEYFERRY_X4C_PAIRING": str(target / f"debug/keyferry-pairing{suffix}"),
+                    "KEYFERRY_X4C_CARGO_TARGET": str(target)}
+            run_cpp_check(compiler, only="runtime-config-test", inspect_executable=lambda runtime:
+                          run(tests, env=env | {"KEYFERRY_X4C_RUNTIME_TEST": str(runtime)}))
+        else:
+            run(tests, env=env)
 
         idf = Path(os.environ.get("KEYFERRY_X4_LOADER_IDF", ROOT / ".tools/esp-idf-v5.5.5"))
         cmake = shutil.which("cmake")
@@ -652,13 +671,15 @@ def main() -> None:
     parser.add_argument("--strict", action="store_true", help="require Rust and C++ toolchains")
     parser.add_argument("--firmware-only", action="store_true", help="run source, Python and native firmware checks without Rust builds")
     parser.add_argument("--x4c-loader", action="store_true", help="run the X4 Classic loader host checks only")
+    parser.add_argument("--x4c-provisioning", action="store_true",
+                        help="include synthetic provisioning, storage parity and grant revocation in X4 host checks")
     args = parser.parse_args()
 
     compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("cl")
-    if args.x4c_loader:
+    if args.x4c_loader or args.x4c_provisioning:
         if not compiler:
             parser.error("--x4c-loader requires a C compiler")
-        run_x4c_check(compiler, require_sdk=True)
+        run_x4c_check(compiler, require_sdk=True, provisioning=args.x4c_provisioning)
         return
 
     run([sys.executable, "scripts/check_process_spawns.py"])

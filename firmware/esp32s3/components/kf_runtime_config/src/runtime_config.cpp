@@ -197,7 +197,7 @@ BootStatus ResolveBootConfig(
 
 BootStatus ResolveOperationalBoot(
     config::SlotStorage& slots, config::RecoveryAnchorStorage& anchors,
-    const std::array<std::uint8_t, 16>& expected_device_id,
+    const std::optional<config::RecoveryDeviceId>& expected_device_id,
     const transport::RuntimeConfig& private_bootstrap,
     config::RoamingPolicyCrypto& crypto, OperationalBootContext* context,
     transport::RuntimeConfig* output, config::Selection* selection) {
@@ -211,7 +211,10 @@ BootStatus ResolveOperationalBoot(
   const auto anchor_read =
       anchors.Read(context->anchor_bytes.data(), context->anchor_bytes.size());
   if (anchor_read == config::AnchorReadStatus::kNotFound) {
-    return ResolveBootConfig(slots, expected_device_id, private_bootstrap,
+    if (!expected_device_id) {
+      return BootStatus::kLockedBootstrapInvalid;
+    }
+    return ResolveBootConfig(slots, *expected_device_id, private_bootstrap,
                              &context->legacy_workspace, &context->legacy,
                              output, selection);
   }
@@ -239,8 +242,9 @@ BootStatus ResolveOperationalBoot(
   if (storage_status != config::StorageStatus::kOk) {
     return BootStatus::kLockedRoamingStorage;
   }
-  const auto bind = BindRoamingRuntime(expected_device_id, crypto,
-                                       &context->roaming);
+  const auto bind = BindRoamingRuntime(
+      expected_device_id.value_or(inspection.anchor.device_id), crypto,
+      &context->roaming);
   if (bind != BindStatus::kOk) {
     *selection = {config::ConfigState::kLockedUnprovisioned,
                   config::SlotId::kNone, 0};

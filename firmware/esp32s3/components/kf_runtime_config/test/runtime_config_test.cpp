@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 
 namespace {
 
@@ -521,9 +522,65 @@ void TestOperationalBootNeverFallsBackAfterAnchorExists() {
   assert(ready.write_attempts == 0 && unreadable.write_attempts == 0);
 }
 
+void TestProvisionedBootRequiresAnActiveMatchingAnchor() {
+  using namespace keyferry::runtime_config;
+  AcceptingRoamingCrypto crypto;
+  OperationalBootContext context{};
+  keyferry::transport::RuntimeConfig output{};
+  keyferry::config::Selection selection{};
+  DualFormatStorage flash;
+  FakeAnchorStorage anchor;
+  const auto resolve = [&] {
+    return ResolveOperationalBoot(flash, anchor, std::nullopt,
+                                  ValidBootstrapConfig(), crypto, &context,
+                                  &output, &selection);
+  };
+  auto roaming = ValidStoredRoamingRuntime();
+  PutRoamingSlot(roaming.persisted, &flash.a);
+  assert(resolve() == BootStatus::kLockedBootstrapInvalid);
+  assert(flash.read_attempts == 0);
+  PutAnchor(roaming.anchor, &anchor);
+  assert(resolve() == BootStatus::kRoaming);
+  assert(output.device_id == roaming.anchor.device_id);
+  roaming.anchor.device_id[0] ^= 1;
+  PutAnchor(roaming.anchor, &anchor);
+  assert(resolve() == BootStatus::kLockedRoamingPolicy);
+  assert(flash.write_attempts == 0 && anchor.write_attempts == 0);
+}
+
+void CheckPreparedStorage(const char* slot_file, const char* anchor_file) {
+  using namespace keyferry::config;
+  const auto read = [](const char* file, auto* bytes) {
+    std::ifstream stream(file, std::ios::binary);
+    assert(stream.read(reinterpret_cast<char*>(bytes->data()),
+                       static_cast<std::streamsize>(bytes->size())));
+    assert(stream.peek() == std::ifstream::traits_type::eof());
+  };
+  std::array<std::uint8_t, 0x4000> partition{};
+  std::array<std::uint8_t, kRecoveryAnchorBytes> anchor{};
+  read(slot_file, &partition);
+  read(anchor_file, &anchor);
+  const SlotView slot{partition.data(), kRoamingConfigSlotBytes};
+  assert(std::all_of(partition.begin() + slot.size, partition.end(),
+                     [](std::uint8_t byte) { return byte == 0xff; }));
+  RoamingEndpointConfig config{};
+  const auto selected = SelectNewestRoaming(slot, slot, &config);
+  assert(selected.state == ConfigState::kReady && selected.generation == 1);
+  const auto inspection = InspectRecoveryAnchor(anchor.data(), anchor.size());
+  assert(inspection.condition == RecoveryAnchorCondition::kValid);
+  const auto policy = RoamingPolicyIdentity(config);
+  assert(ReconcilePolicy(inspection, &policy) == PolicyReconciliation::kReady);
+  std::array<std::uint8_t, kRoamingConfigSlotBytes> encoded_slot{};
+  std::array<std::uint8_t, kRecoveryAnchorBytes> encoded_anchor{};
+  assert(EncodeRoamingSlot(1, config, &encoded_slot));
+  assert(EncodeRecoveryAnchor(inspection.anchor, &encoded_anchor));
+  assert(std::equal(encoded_slot.begin(), encoded_slot.end(), partition.begin()));
+  assert(encoded_anchor == anchor);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   TestBootSourceIsFailClosed();
   TestStoredRuntimeOwnsExactViews();
   TestStoredRuntimeAllowsBleOnlyConfiguration();
@@ -531,6 +588,12 @@ int main() {
   TestUnsupportedOrMismatchedConfigLocks();
   TestCompleteBootResolutionMatrix();
   TestOperationalBootNeverFallsBackAfterAnchorExists();
+  TestProvisionedBootRequiresAnActiveMatchingAnchor();
+  if (argc == 3) {
+    CheckPreparedStorage(argv[1], argv[2]);
+  } else {
+    assert(argc == 1);
+  }
   std::puts("runtime_config_test: ok");
   return 0;
 }

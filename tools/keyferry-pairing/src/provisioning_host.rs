@@ -21,8 +21,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     hex, owner_kit, parse_hex, parse_uuid, publish_json_owner_only, random_array, read_bounded,
-    read_json_private, remove_private_durable, validate_bundle, DeviceConfig, WifiConfig,
-    DAEMON_SECRETS, DEVICE_CONFIG, FIRMWARE_CERT, OWNER_KIT_MAX_BYTES, RECOVERY_DIR,
+    read_json_private, remove_private_durable, validate_bundle, write_new_owner_only, DeviceConfig,
+    WifiConfig, DAEMON_SECRETS, DEVICE_CONFIG, FIRMWARE_CERT, OWNER_KIT_MAX_BYTES, RECOVERY_DIR,
     RECOVERY_SECRET, WIFI_CONFIG,
 };
 
@@ -1375,6 +1375,73 @@ fn build_initial_roaming_material(
         recovery_secret: authority.device_recovery_secret,
         payload,
     })
+}
+
+pub(super) fn write_x4_dry_run_storage(
+    kit: &Path,
+    passphrase: &[u8],
+    device: [u8; 16],
+    receipt: [u8; 32],
+    output: &Path,
+) -> Result<(), &'static str> {
+    let kit = read_bounded(kit, OWNER_KIT_MAX_BYTES)?;
+    let authority = selected_owner_authority(&kit, passphrase, Some(device))?;
+    // This isolated fixture must never reuse any deployed Wi-Fi configuration.
+    let wifi = WifiConfig {
+        schema_version: super::SCHEMA_VERSION,
+        ssid: "keyferry-example-test".to_owned(),
+        password: "synthetic-wireless-fixture".to_owned(),
+    };
+    let mut material = build_initial_roaming_material(&authority, &wifi)?;
+    let (slot, anchor) = x4_initial_storage(&material, &receipt);
+    material.recovery_secret.zeroize();
+    material.payload.zeroize();
+    write_new_owner_only(&output.join("roaming-slot.bin"), slot.as_slice())?;
+    write_new_owner_only(&output.join("anchor.bin"), anchor.as_slice())
+}
+
+// The flash envelopes are validated against the firmware's native encoders.
+// The authenticated policy inside is identical to first-boot USB provisioning.
+fn x4_initial_storage(
+    material: &RoamingMaterial,
+    receipt: &[u8; 32],
+) -> (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>) {
+    const RECOVERY_ANCHOR_BYTES: u16 = 180;
+    const SLOT_HEADER_BYTES: u16 = 28;
+    let policy = material.payload.as_slice();
+    let mut slot = Zeroizing::new(Vec::with_capacity(
+        SLOT_HEADER_BYTES as usize + policy.len(),
+    ));
+    slot.extend_from_slice(b"KFC2");
+    slot.extend_from_slice(&2u16.to_be_bytes());
+    slot.extend_from_slice(&SLOT_HEADER_BYTES.to_be_bytes());
+    slot.extend_from_slice(&1u64.to_be_bytes());
+    slot.extend_from_slice(&(policy.len() as u32).to_be_bytes());
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&slot);
+    crc.update(b"CMIT");
+    crc.update(policy);
+    slot.extend_from_slice(&crc.finalize().to_be_bytes());
+    slot.extend_from_slice(b"CMIT");
+    slot.extend_from_slice(policy);
+
+    let mut transaction = Sha256::new();
+    transaction.update(b"keyferry.x4c-provisioning.v1\0");
+    transaction.update(receipt);
+    transaction.update(material.device_id);
+    let mut anchor = Zeroizing::new(Vec::with_capacity(RECOVERY_ANCHOR_BYTES as usize));
+    anchor.extend_from_slice(b"KFR2");
+    anchor.extend_from_slice(&1u16.to_be_bytes());
+    anchor.extend_from_slice(&RECOVERY_ANCHOR_BYTES.to_be_bytes());
+    anchor.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]); // Active anchor, reserved zeros.
+    anchor.extend_from_slice(&policy[POLICY_EPOCH_OFFSET..POLICY_SEQUENCE_OFFSET + 8]);
+    anchor.extend_from_slice(&policy[..POLICY_EPOCH_OFFSET]);
+    anchor.extend_from_slice(&material.recovery_secret);
+    anchor.extend_from_slice(&policy[POLICY_HASH_OFFSET..POLICY_HASH_OFFSET + 32]);
+    anchor.extend_from_slice(&transaction.finalize()[..16]);
+    let crc = crc32fast::hash(&anchor);
+    anchor.extend_from_slice(&crc.to_be_bytes());
+    (slot, anchor)
 }
 
 fn build_successor_material(
