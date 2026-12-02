@@ -546,7 +546,8 @@ bool EndpointSession::HandleAuthenticated(const protocol::DecodedFrame& frame) {
              type == protocol::MessageType::kSetDisplayOrientation ||
              type == protocol::MessageType::kGetScreenPower ||
              type == protocol::MessageType::kSetScreenPower ||
-             type == protocol::MessageType::kGetBlePairing) {
+             type == protocol::MessageType::kGetBlePairing ||
+             type == protocol::MessageType::kSetBlePasskey) {
     // A settings request the runtime cannot take now (output not neutral, a status still
     // queued) is a correlated rejection the host reports, not a reason to drop the link.
     handled = effects_.AuthenticatedFrame(epoch_, frame) ||

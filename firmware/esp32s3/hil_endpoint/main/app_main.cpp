@@ -786,15 +786,24 @@ class HilRuntime final : public keyferry::transport::Delegate,
               frame.sequence, requested, true,
               requested != display_orientation_};
         }
-      } else if (!kX4Classic && type == keyferry::protocol::MessageType::kGetBlePairing) {
-        // Read-only: lets a controller show the pairing code of a board without a screen.
-        handled = frame.payload_length == 0 && !pending_ble_pairing_status_.available;
+      } else if (!kX4Classic && (type == keyferry::protocol::MessageType::kGetBlePairing ||
+                                 type == keyferry::protocol::MessageType::kSetBlePasskey)) {
+        // The host shows the pairing code; the controller reads this status and enters the code.
+        const bool set = type == keyferry::protocol::MessageType::kSetBlePasskey;
+        handled = frame.payload_length == (set ? 4U : 0U) && !pending_ble_pairing_status_.available;
+        if (handled && set) {
+          const std::uint32_t code = static_cast<std::uint32_t>(frame.payload[0]) |
+                                     (static_cast<std::uint32_t>(frame.payload[1]) << 8) |
+                                     (static_cast<std::uint32_t>(frame.payload[2]) << 16) |
+                                     (static_cast<std::uint32_t>(frame.payload[3]) << 24);
+          handled = output_mode_ == keyferry::protocol::OutputMode::kBleHid &&
+                    ble_hid_.SubmitPasskey(code);
+        }
         if (handled) {
           PendingBlePairingStatus pending{frame.sequence, output_mode_, 0, 0, true};
           if (output_mode_ == keyferry::protocol::OutputMode::kBleHid) {
             const auto ble_status = ble_hid_.status();
-            pending.state = ble_status.ready ? 2U : 1U;
-            pending.passkey = ble_status.ready ? 0U : ble_status.passkey % 1000000U;
+            pending.state = ble_status.ready ? 2U : (ble_status.awaiting_passkey ? 3U : 1U);
           }
           pending_ble_pairing_status_ = pending;
         }

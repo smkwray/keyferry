@@ -61,6 +61,8 @@ struct State {
   std::uint16_t connection_interval_units{24};
   std::uint32_t generation{};
   std::uint32_t passkey{};
+  std::uint16_t passkey_connection{kNoConnection};
+  bool awaiting_passkey{};
   std::uint8_t address_type{};
   std::uint8_t protocol_mode{BLE_SVC_HID_PROTO_MODE_REPORT};
   bool initialized{};
@@ -334,6 +336,7 @@ int GapEvent(ble_gap_event* event, void*) {
       portENTER_CRITICAL(&g_state.lock);
       if (event->disconnect.conn.conn_handle == g_state.connection_handle) {
         g_state.connection_handle = kNoConnection;
+        g_state.awaiting_passkey = false;
         g_state.authenticated = false;
         g_state.boot_subscribed = false;
         g_state.report_subscribed = false;
@@ -360,6 +363,7 @@ int GapEvent(ble_gap_event* event, void*) {
       bool release_started = false;
       portENTER_CRITICAL(&g_state.lock);
       if (secure && event->enc_change.conn_handle == g_state.connection_handle) {
+        g_state.awaiting_passkey = false;
         g_state.authenticated = true;
         g_state.unbonded_advertising_allowed = false;
         static_cast<void>(g_state.enrollment.Authenticated());
@@ -375,20 +379,16 @@ int GapEvent(ble_gap_event* event, void*) {
       return 0;
     }
     case BLE_GAP_EVENT_PASSKEY_ACTION: {
-      ble_sm_io io{};
-      io.action = event->passkey.params.action;
-      if (io.action != BLE_SM_IOACT_DISP) {
+      // Keyboard Only: the host shows the code and the controller enters it (SubmitPasskey).
+      if (event->passkey.params.action != BLE_SM_IOACT_INPUT) {
         MarkEvent(kEventFault);
         Terminate(BLE_ERR_AUTH_FAIL);
         return 0;
       }
       portENTER_CRITICAL(&g_state.lock);
-      io.passkey = g_state.passkey;
+      g_state.passkey_connection = event->passkey.conn_handle;
+      g_state.awaiting_passkey = true;
       portEXIT_CRITICAL(&g_state.lock);
-      if (ble_sm_inject_io(event->passkey.conn_handle, &io) != 0) {
-        MarkEvent(kEventFault);
-        Terminate(BLE_ERR_AUTH_FAIL);
-      }
       return 0;
     }
     case BLE_GAP_EVENT_REPEAT_PAIRING:
@@ -468,7 +468,7 @@ bool IdfBleHidPeripheral::Initialize() {
   g_state.enrollment = EnrollmentWindow{};
   ble_hs_cfg.reset_cb = HostReset;
   ble_hs_cfg.sync_cb = HostSynchronized;
-  ble_hs_cfg.sm_io_cap = BLE_HS_IO_DISPLAY_ONLY;
+  ble_hs_cfg.sm_io_cap = BLE_HS_IO_KEYBOARD_ONLY;
   ble_hs_cfg.sm_bonding = 1;
   ble_hs_cfg.sm_mitm = 1;
   ble_hs_cfg.sm_sc = 1;
@@ -697,6 +697,26 @@ bool IdfBleHidPeripheral::ready() const {
   return value;
 }
 
+bool IdfBleHidPeripheral::SubmitPasskey(const std::uint32_t passkey) {
+  if (passkey > 999999U) return false;
+  portENTER_CRITICAL(&g_state.lock);
+  const bool waiting = g_owner == this && g_state.awaiting_passkey &&
+                       g_state.passkey_connection == g_state.connection_handle;
+  const std::uint16_t connection = g_state.passkey_connection;
+  g_state.awaiting_passkey = false;
+  portEXIT_CRITICAL(&g_state.lock);
+  if (!waiting) return false;
+  ble_sm_io io{};
+  io.action = BLE_SM_IOACT_INPUT;
+  io.passkey = passkey;
+  if (ble_sm_inject_io(connection, &io) != 0) {
+    MarkEvent(kEventFault);
+    Terminate(BLE_ERR_AUTH_FAIL);
+    return false;
+  }
+  return true;
+}
+
 PeripheralStatus IdfBleHidPeripheral::status() const {
   portENTER_CRITICAL(&g_state.lock);
   const PeripheralStatus value{
@@ -709,6 +729,7 @@ PeripheralStatus IdfBleHidPeripheral::status() const {
       g_state.authenticated,
       IsSubscribedLocked(),
       g_owner == this && g_state.stage == PeripheralStage::kReady,
+      g_state.awaiting_passkey,
   };
   portEXIT_CRITICAL(&g_state.lock);
   return value;

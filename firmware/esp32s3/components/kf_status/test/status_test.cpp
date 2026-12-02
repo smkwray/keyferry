@@ -136,8 +136,8 @@ int main(const int argc, char** argv) {
   assert(std::strcmp(waiting_summary.line(0).text.data(), "BT KEYBOARD") ==
          0);
   assert(std::strcmp(waiting_summary.line(1).text.data(),
-                     "PAIR CODE 012345") == 0);
-  assert(std::strcmp(waiting_summary.line(2).text.data(), "ADD IN WINDOWS") ==
+                     "PAIR FROM HOST") == 0);
+  assert(std::strcmp(waiting_summary.line(2).text.data(), "CODE VIA KEYCTL") ==
          0);
   assert(std::strcmp(waiting_summary.line(3).text.data(), "CONTROL WIFI") ==
          0);
@@ -145,9 +145,9 @@ int main(const int argc, char** argv) {
   const Presentation pairing_summary =
       BuildPresentation(pairing, Page::kSummary);
   assert(std::strcmp(pairing_summary.line(1).text.data(),
-                     "PAIR CODE 012345") == 0);
+                     "PAIR FROM HOST") == 0);
   assert(std::strcmp(pairing_summary.line(2).text.data(),
-                     "ADD IN WINDOWS") == 0);
+                     "CODE VIA KEYCTL") == 0);
   pairing.ble_hid_authenticated = true;
   pairing.ble_hid_ready = true;
   const Presentation ready_keyboard =

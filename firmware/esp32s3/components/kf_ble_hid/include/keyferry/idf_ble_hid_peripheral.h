@@ -31,6 +31,8 @@ struct PeripheralStatus {
   bool authenticated{};
   bool subscribed{};
   bool ready{};
+  // The host is showing a pairing code that the controller must enter.
+  bool awaiting_passkey{};
 };
 
 struct PeripheralEvents {
@@ -73,6 +75,8 @@ class IdfBleHidPeripheral final {
   BondResetResult ResetBond();
   BondResetResult ResetBondAndEnroll(std::uint64_t now_ms);
   bool CancelEnrollment();
+  // Enters the code the host displays; false unless pairing is waiting for it.
+  bool SubmitPasskey(std::uint32_t passkey);
   void Disconnect();
 
   [[nodiscard]] bool ready() const;

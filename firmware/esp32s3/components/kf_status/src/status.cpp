@@ -243,14 +243,13 @@ Presentation BuildPresentation(const Snapshot& snapshot,
   if (snapshot.ble_hid_mode) {
     add(LineRole::kActivity, Tone::kAccent, "BT KEYBOARD");
     if (!snapshot.ble_hid_ready) {
-      add(LineRole::kDetail, Tone::kPrimary, "PAIR CODE %06lu",
-          static_cast<unsigned long>(snapshot.ble_hid_passkey));
+      add(LineRole::kDetail, Tone::kPrimary, "PAIR FROM HOST");
     } else {
       add(LineRole::kDetail, Tone::kPrimary, "PAIRED");
     }
     add(LineRole::kUsb,
         snapshot.ble_hid_ready ? Tone::kPrimary : Tone::kSecondary,
-        "%s", snapshot.ble_hid_ready ? "READY" : "ADD IN WINDOWS");
+        "%s", snapshot.ble_hid_ready ? "READY" : "CODE VIA KEYCTL");
     add(LineRole::kLink,
         snapshot.link == LinkPath::kOffline ? Tone::kSecondary
                                             : Tone::kPrimary,

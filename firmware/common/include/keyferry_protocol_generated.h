@@ -174,6 +174,7 @@ enum class MessageType : std::uint8_t {
   kError = 0x21,
   kLegacyUsbStatusReserved = 0x22,
   kBlePairingStatus = 0x23,
+  kSetBlePasskey = 0x24,
   kAuthChallenge = 0x40,
   kAuthResponse = 0x41,
   kSessionReady = 0x42,

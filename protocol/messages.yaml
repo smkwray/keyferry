@@ -169,6 +169,10 @@ messages:
     id: 0x23
     transport: network
     direction: device-to-host
+  - name: SET_BLE_PASSKEY
+    id: 0x24
+    transport: network
+    direction: host-to-device
   - name: AUTH_CHALLENGE
     id: 0x40
     transport: network
