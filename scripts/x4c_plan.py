@@ -290,18 +290,31 @@ def storage_grant_digest(pairing, installation, anchor, slot):
     return digest.decode("ascii")
 
 
-def prepare_provisioning(receipt_path, output, pairing, idf_python, root):
-    """Stage synthetic-only images via the shared stick provisioner and clear NVS generator."""
+def prepare_provisioning(receipt_path, output, pairing, idf_python, root, owner=None):
+    """Stage X4 storage via the shared stick provisioner and clear NVS generator.
+
+    Without `owner` the storage is synthetic. With `owner` (owner_kit, installation, network_bundle,
+    secret_runner) it mints a real device from the owner kit; `secret_runner` prefixes the command
+    with a masked prompt that delivers the one owner-kit passphrase on stdin.
+    """
     receipt_path = private_path(receipt_path, root)
     output = private_path(output, root)
     _, stock, _, receipt_sha256 = read_first_session(receipt_path)
     if stock[TABLE_OFFSET:TABLE_OFFSET + SECTOR_SIZE] != STOCK_TABLE:
         raise ValueError("X4 provisioning requires the original X4 reference table")
-    command = [str(pairing.resolve()), "prepare-stick", "--x4-dry-run", receipt_sha256, "--output", str(output)]
-    result = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+    if owner is None:
+        command = [str(pairing.resolve()), "prepare-stick", "--x4-dry-run", receipt_sha256, "--output", str(output)]
+        result = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+    else:
+        create_private_directory(output)
+        command = [*owner["secret_runner"], str(pairing.resolve()), "prepare-stick",
+                   "--owner-kit", str(owner["owner_kit"]), "--installation", str(owner["installation"]),
+                   "--network-bundle", str(owner["network_bundle"]), "--x4-receipt", receipt_sha256,
+                   "--output", str(output / "prepare")]
+        result = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL, timeout=None)
     if result.returncode:
-        raise ValueError("synthetic stick preparation failed")
+        raise ValueError("stick preparation failed")
     staged = output / "prepare"
     metadata = parse_metadata(read_limited(staged / "prepared.json", 4096))
     device = check_provisioning_metadata(metadata, receipt_sha256)

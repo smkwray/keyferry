@@ -1387,20 +1387,28 @@ fn build_initial_roaming_material(
     })
 }
 
-pub(super) fn write_x4_dry_run_storage(
+pub(super) fn write_x4_storage(
     kit: &Path,
     passphrase: &[u8],
     device: [u8; 16],
     receipt: [u8; 32],
+    network: Option<&Path>,
     output: &Path,
 ) -> Result<(), &'static str> {
     let kit = read_bounded(kit, OWNER_KIT_MAX_BYTES)?;
     let authority = selected_owner_authority(&kit, passphrase, Some(device))?;
-    // This isolated fixture must never reuse any deployed Wi-Fi configuration.
-    let wifi = WifiConfig {
-        schema_version: super::SCHEMA_VERSION,
-        ssid: "keyferry-example-test".to_owned(),
-        password: "synthetic-wireless-fixture".to_owned(),
+    let wifi = match network {
+        // A real X4 takes the owner's Wi-Fi from the private network bundle.
+        Some(bundle) => {
+            validate_bundle(bundle)?;
+            read_json_private(&bundle.join(WIFI_CONFIG))?
+        }
+        // The isolated dry-run fixture must never reuse any deployed Wi-Fi configuration.
+        None => WifiConfig {
+            schema_version: super::SCHEMA_VERSION,
+            ssid: "keyferry-example-test".to_owned(),
+            password: "synthetic-wireless-fixture".to_owned(),
+        },
     };
     let mut material = build_initial_roaming_material(&authority, &wifi)?;
     let (slot, anchor) = x4_initial_storage(&material, &receipt);
