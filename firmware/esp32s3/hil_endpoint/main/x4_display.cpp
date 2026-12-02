@@ -17,7 +17,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "keyferry/status_display_layout.h"
+#include "x4_screen.h"
 
 namespace keyferry::x4 {
 namespace {
@@ -31,8 +31,9 @@ constexpr auto kDc = static_cast<gpio_num_t>(dc_gpio);
 constexpr auto kBusy = static_cast<gpio_num_t>(busy_gpio);
 constexpr auto kSpi = SPI2_HOST;
 constexpr int kRow = width / 8;
-constexpr int kStatusTop = 106;
-constexpr int kStatusEnd = 306;
+constexpr int kStatusTop = render::kDynamicTop;
+constexpr int kStatusEnd = render::kDynamicEnd;
+static_assert(width == render::kWidth && height == render::kHeight);
 constexpr char kTag[] = "kf_x4";
 
 EXT_RAM_BSS_ATTR std::array<std::uint8_t, kRow * height> frame;
@@ -341,76 +342,6 @@ class Panel {
   bool outstanding_{};
 };
 
-const char* LinkText(Link link) {
-  switch (link) {
-    case Link::kStarting: return "STARTING";
-    case Link::kLocked: return "LOCKED";
-    case Link::kConnecting: return "CONNECTING";
-    case Link::kAuthenticated: return "AUTHENTICATED";
-    case Link::kFault: return "FAULT";
-  }
-  return "UNKNOWN";
-}
-
-const char* ResultText(protocol::ResultCode result) {
-  switch (result) {
-    case protocol::ResultCode::kEmitted: return "EMITTED";
-    case protocol::ResultCode::kAborted: return "ABORTED";
-    case protocol::ResultCode::kRejected: return "REJECTED";
-    case protocol::ResultCode::kUnknown: return "UNCERTAIN";
-    default: return "NONE";
-  }
-}
-
-const char* ExitText(const Screen& screen) {
-  switch (screen.exit) {
-    case ExitState::kWaiting: return "RELEASING USB INPUT";
-    case ExitState::kConfirmed:
-    case ExitState::kOffline: return "USB INPUT SAFE";
-    case ExitState::kUnconfirmed:
-    case ExitState::kTimeout: return "UNPLUG USB - RELEASE UNCERTAIN";
-    case ExitState::kUsbError: return "USB HANDOFF FAILED - RESET";
-    case ExitState::kPanelError: return "DISPLAY HANDOFF FAILED - RESET";
-    default: return "HOLD BACK TO RETURN TO READER";
-  }
-}
-
-const char* StoreText(StoreStatus status) {
-  switch (status) {
-    case StoreStatus::kMissing: return "STORES MISSING";
-    case StoreStatus::kInvalid: return "STORES INVALID";
-    case StoreStatus::kOverlap: return "STORES OVERLAP";
-    case StoreStatus::kNvsError: return "PRIVATE NVS ERROR";
-    case StoreStatus::kReady: return "";
-  }
-  return "";
-}
-
-status::display_layout::Glyph Glyph(const char character) {
-  switch (character) {
-    case 'e': return {0, 0, 14, 17, 31, 16, 14};
-    case 'y': return {0, 0, 17, 17, 15, 1, 14};
-    case 'f': return {6, 9, 8, 28, 8, 8, 8};
-    case 'r': return {0, 0, 22, 25, 16, 16, 16};
-    default: return status::display_layout::GlyphRows(character);
-  }
-}
-
-void Draw(int x, int y, int scale, const char* text, bool rotated) {
-  for (; *text != '\0' && x + 5 * scale <= width; ++text, x += 6 * scale) {
-    const auto glyph = Glyph(*text);
-    for (int row = 0; row < 7 * scale; ++row) {
-      const int y_pixel = rotated ? height - 1 - y - row : y + row;
-      for (int column = 0; column < 5 * scale; ++column) {
-        if ((glyph[row / scale] & (16U >> (column / scale))) == 0) continue;
-        const int x_pixel = rotated ? width - 1 - x - column : x + column;
-        frame[y_pixel * kRow + x_pixel / 8] &=
-            static_cast<std::uint8_t>(~(0x80U >> (x_pixel % 8)));
-      }
-    }
-  }
-}
-
 struct DisplayContext {
   Screen initial{};
   bool rotated{};
@@ -434,18 +365,8 @@ void DisplayTask(void* raw_context) {
                            : updates.Take(false, &screen);
     if (paint) {
       health.BeginPaint(NowMs());
-      frame.fill(0xFF);
-      Draw(36, 32, 7, "Keyferry", context.rotated);
-      Draw(36, 115, 3, "LINK:", context.rotated);
-      Draw(142, 115, 3, LinkText(screen.link), context.rotated);
-      Draw(36, 154, 3, "INPUT:", context.rotated);
-      Draw(160, 154, 3, screen.armed ? "ARMED" : "DISARMED", context.rotated);
-      Draw(36, 193, 3, "LAST RESULT:", context.rotated);
-      Draw(270, 193, 3, ResultText(screen.result), context.rotated);
-      Draw(36, 232, 3, StoreText(screen.stores), context.rotated);
-      Draw(36, 271, 3, ExitText(screen), context.rotated);
-      Draw(36, 365, 3, "IF DISPLAY STALLS OR INPUT STICKS", context.rotated);
-      Draw(36, 399, 3, "UNPLUG USB", context.rotated);
+      render::Canvas canvas(frame.data(), context.rotated);
+      render::Paint(canvas, screen);
       ready = panel.Paint(partial, context.rotated);
       health.EndPaint(ready);
       partial = true;

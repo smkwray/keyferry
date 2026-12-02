@@ -271,6 +271,16 @@ def run_cpp_check(compiler: str, *, only=None, inspect_executable=None) -> None:
                 ],
             ),
             (
+                "x4-screen-test",
+                [
+                    ROOT / "firmware/common/include",
+                    ROOT / "firmware/esp32s3/components/kf_secure_endpoint/include",
+                    ROOT / "firmware/esp32s3/components/kf_output_mode/include",
+                    ROOT / "firmware/esp32s3/hil_endpoint/main",
+                ],
+                [ROOT / "firmware/esp32s3/hil_endpoint/test/x4_screen_test.cpp"],
+            ),
+            (
                 "output-mode-test",
                 [
                     ROOT / "firmware/esp32s3/components/kf_output_mode/include",
