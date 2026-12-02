@@ -599,6 +599,8 @@ pub struct FirmwareView {
     pub usb_file_handoff_v1: bool,
     #[serde(default)]
     pub usb_file_set_v2: bool,
+    #[serde(default)]
+    pub ble_pairing_status_v1: bool,
     #[serde(default = "unsupported_keyboard_lock_state")]
     pub keyboard_lock_state: String,
 }
@@ -827,6 +829,77 @@ pub struct ScreenPowerStatus {
 #[serde(deny_unknown_fields)]
 pub struct SetScreenPowerRequest {
     pub power: ScreenPower,
+}
+
+pub const BLE_PAIRING_SCHEMA_V1: &str = "keyferry.ble-pairing.v1";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlePairingState {
+    NotBluetooth,
+    NotPaired,
+    Paired,
+    EnteringCode,
+}
+
+/// Wire form of `BLE_PAIRING_STATUS`. The host shows the code; the board never reports one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransportBlePairingStatus {
+    pub output_mode: OutputMode,
+    pub state: BlePairingState,
+}
+
+impl TransportBlePairingStatus {
+    /// Strictly decodes the six-byte payload: mode, state, reserved zero `u32`.
+    pub fn from_payload(payload: &[u8]) -> Result<Self, &'static str> {
+        let [mode, state, reserved @ ..] = payload else {
+            return Err("Bluetooth pairing response has the wrong payload length");
+        };
+        if reserved.len() != 4 {
+            return Err("Bluetooth pairing response has the wrong payload length");
+        }
+        let output_mode = OutputMode::from_wire(*mode)
+            .ok_or("Bluetooth pairing response has an invalid output mode")?;
+        let state = match *state {
+            0x00 => BlePairingState::NotBluetooth,
+            0x01 => BlePairingState::NotPaired,
+            0x02 => BlePairingState::Paired,
+            0x03 => BlePairingState::EnteringCode,
+            _ => return Err("Bluetooth pairing response has an invalid state"),
+        };
+        if (output_mode == OutputMode::BleHid) == (state == BlePairingState::NotBluetooth) {
+            return Err("Bluetooth pairing response state does not match its output mode");
+        }
+        if reserved != [0, 0, 0, 0] {
+            return Err("Bluetooth pairing response has a nonzero reserved field");
+        }
+        Ok(Self { output_mode, state })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BlePairingStatus {
+    pub schema: &'static str,
+    pub device_id: String,
+    pub output_mode: OutputMode,
+    pub state: BlePairingState,
+}
+
+/// The 6-digit code the target host shows. Never logged or echoed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetBlePasskeyRequest {
+    pub code: String,
+}
+
+impl SetBlePasskeyRequest {
+    pub fn passkey(&self) -> Option<u32> {
+        if self.code.len() == 6 && self.code.bytes().all(|byte| byte.is_ascii_digit()) {
+            self.code.parse().ok()
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1342,6 +1415,10 @@ pub trait DeviceTransport: Send + Sync {
         false
     }
 
+    fn supports_ble_pairing_status(&self) -> bool {
+        false
+    }
+
     fn supports_ble_hid_bond_reset(&self) -> bool {
         false
     }
@@ -1401,6 +1478,13 @@ pub trait DeviceTransport: Send + Sync {
         &'a self,
         _requested: Option<ScreenPower>,
     ) -> BoxFuture<'a, Result<TransportScreenPowerStatus, TransportError>> {
+        Box::pin(async { Err(TransportError::NotImplemented) })
+    }
+
+    fn ble_pairing_status<'a>(
+        &'a self,
+        _passkey: Option<u32>,
+    ) -> BoxFuture<'a, Result<TransportBlePairingStatus, TransportError>> {
         Box::pin(async { Err(TransportError::NotImplemented) })
     }
 
@@ -2659,6 +2743,10 @@ impl Daemon {
                 get(get_screen_power).post(set_screen_power),
             )
             .route(
+                "/v1/devices/{id}/ble-pairing",
+                get(get_ble_pairing).post(set_ble_passkey),
+            )
+            .route(
                 "/v1/devices/{id}/ble-hid-bond/reset",
                 post(reset_ble_hid_bond),
             )
@@ -3633,6 +3721,9 @@ impl Daemon {
                 != 0,
             usb_file_set_v2: identity.device_capability_mask
                 & keyferry_protocol::capability::USB_FILE_SET_V2
+                != 0,
+            ble_pairing_status_v1: identity.device_capability_mask
+                & keyferry_protocol::capability::BLE_PAIRING_STATUS_V1
                 != 0,
             keyboard_lock_state: unsupported_keyboard_lock_state(),
         })
@@ -4882,6 +4973,35 @@ impl Daemon {
             active: status.active,
             stored: status.stored,
             available: status.available,
+        })
+    }
+
+    /// Reads pairing state, or enters the host-shown code. Sends no keystrokes, so it never
+    /// requires an idle or disarmed device. The code is never logged.
+    pub async fn ble_pairing(
+        &self,
+        id: &str,
+        passkey: Option<u32>,
+    ) -> Result<BlePairingStatus, ApiError> {
+        let handle = self.lookup(id)?;
+        let transport = {
+            let device = handle.0.lock().expect("device runtime lock");
+            if !device.transport.supports_ble_pairing_status() {
+                return Err(ApiError::rejected(
+                    "device lacks Bluetooth pairing-status capability",
+                ));
+            }
+            device.transport.clone()
+        };
+        let status = transport
+            .ble_pairing_status(passkey)
+            .await
+            .map_err(|error| map_transport_control_error("Bluetooth pairing request", error))?;
+        Ok(BlePairingStatus {
+            schema: BLE_PAIRING_SCHEMA_V1,
+            device_id: id.to_owned(),
+            output_mode: status.output_mode,
+            state: status.state,
         })
     }
 
@@ -7031,6 +7151,28 @@ async fn set_display_orientation(
     ))
 }
 
+async fn get_ble_pairing(
+    Path(id): Path<String>,
+    State(daemon): State<Daemon>,
+    headers: HeaderMap,
+) -> Result<Json<BlePairingStatus>, ApiError> {
+    authorize(&headers, &daemon)?;
+    Ok(Json(daemon.ble_pairing(&id, None).await?))
+}
+
+async fn set_ble_passkey(
+    Path(id): Path<String>,
+    State(daemon): State<Daemon>,
+    headers: HeaderMap,
+    Json(request): Json<SetBlePasskeyRequest>,
+) -> Result<Json<BlePairingStatus>, ApiError> {
+    authorize(&headers, &daemon)?;
+    let passkey = request
+        .passkey()
+        .ok_or_else(|| ApiError::rejected("code must be exactly six digits"))?;
+    Ok(Json(daemon.ble_pairing(&id, Some(passkey)).await?))
+}
+
 async fn get_screen_power(
     Path(id): Path<String>,
     State(daemon): State<Daemon>,
@@ -8490,6 +8632,47 @@ mod tests {
         assert!(status.restart_pending);
     }
 
+
+    #[test]
+    fn ble_pairing_status_payload_is_strict() {
+        let status = |payload: &[u8]| TransportBlePairingStatus::from_payload(payload);
+        let entering = status(&[0x02, 0x03, 0, 0, 0, 0]).expect("entering");
+        assert_eq!(entering.state, BlePairingState::EnteringCode);
+        assert_eq!(status(&[0x02, 0x01, 0, 0, 0, 0]).unwrap().state, BlePairingState::NotPaired);
+        assert_eq!(status(&[0x02, 0x02, 0, 0, 0, 0]).unwrap().state, BlePairingState::Paired);
+        let usb = status(&[0x01, 0x00, 0, 0, 0, 0]).expect("usb");
+        assert_eq!((usb.output_mode, usb.state), (OutputMode::UsbHid, BlePairingState::NotBluetooth));
+        // Length, state, mode/state agreement and the reserved zero field are protocol faults.
+        for bad in [
+            &[0x02, 0x01, 0, 0, 0][..],
+            &[0x02, 0x01, 0, 0, 0, 0, 0],
+            &[0x02, 0x04, 0, 0, 0, 0],
+            &[0x03, 0x01, 0, 0, 0, 0],
+            &[0x01, 0x01, 0, 0, 0, 0],
+            &[0x02, 0x00, 0, 0, 0, 0],
+            &[0x02, 0x03, 0x39, 0x30, 0, 0],
+            &[0x01, 0x00, 0, 0, 0, 0x01],
+        ] {
+            assert!(status(bad).is_err(), "{bad:?}");
+        }
+        let code = |code: &str| SetBlePasskeyRequest { code: code.to_owned() }.passkey();
+        assert_eq!(code("012345"), Some(12_345));
+        assert_eq!(code("999999"), Some(999_999));
+        for bad in ["12345", "1234567", "12a456", "+12345", " 12345", ""] {
+            assert_eq!(code(bad), None, "{bad}");
+        }
+        assert!(serde_json::from_str::<SetBlePasskeyRequest>(r#"{"code":"012345","x":1}"#).is_err());
+        assert_eq!(
+            serde_json::to_value(BlePairingStatus {
+                schema: BLE_PAIRING_SCHEMA_V1,
+                device_id: "d".to_owned(),
+                output_mode: OutputMode::BleHid,
+                state: BlePairingState::EnteringCode,
+            })
+            .unwrap(),
+            serde_json::json!({"schema":"keyferry.ble-pairing.v1","device_id":"d","output_mode":"ble-hid","state":"entering-code"})
+        );
+    }
     #[tokio::test]
     async fn screen_power_targets_one_capable_idle_device_and_requires_strict_body() {
         assert!(

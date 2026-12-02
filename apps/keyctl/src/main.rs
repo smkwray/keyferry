@@ -255,6 +255,7 @@ fn needs_service(command: Option<&str>) -> bool {
                 | "output-mode"
                 | "display-orientation"
                 | "screen-power"
+                | "ble-pairing"
                 | "maintenance"
                 | "forget-bluetooth"
                 | "arm"
@@ -791,6 +792,23 @@ fn run_command(client: &Client, args: Vec<String>) -> Result<(), ClientError> {
                 Some(_) => Err(ClientError("screen power must be on or off".to_owned())),
             }
         }
+        Some("ble-pairing") => {
+            let usage = || ClientError("usage: keyctl ble-pairing DEVICE [--code 123456]".to_owned());
+            let device = args.get(1).ok_or_else(usage)?;
+            let path = format!("/v1/devices/{device}/ble-pairing");
+            let response = match &args[2..] {
+                [] => client.request("GET", &path, None)?,
+                [flag, code] if flag == "--code" => {
+                    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(ClientError("the code must be exactly six digits".to_owned()));
+                    }
+                    let body = serde_json::json!({ "code": code }).to_string();
+                    client.request("POST", &path, Some(&body))?
+                }
+                _ => return Err(usage()),
+            };
+            print_ble_pairing_response(&response, device)
+        }
         Some("maintenance") => {
             if args.len() != 3 || !matches!(args[2].as_str(), "begin" | "finish") {
                 return Err(ClientError(
@@ -934,6 +952,27 @@ fn print_screen_power_response(
     {
         return Err(ClientError(
             "screen-power response did not match the selected device or request".to_owned(),
+        ));
+    }
+    print_json(body)
+}
+
+fn print_ble_pairing_response(body: &str, device_id: &str) -> Result<(), ClientError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|_| ClientError("invalid Bluetooth pairing response".to_owned()))?;
+    if value.get("schema").and_then(Value::as_str) != Some("keyferry.ble-pairing.v1")
+        || value.get("device_id").and_then(Value::as_str) != Some(device_id)
+        || !matches!(
+            value.get("output_mode").and_then(Value::as_str),
+            Some("usb-hid" | "ble-hid")
+        )
+        || !matches!(
+            value.get("state").and_then(Value::as_str),
+            Some("not-bluetooth" | "not-paired" | "paired" | "entering-code")
+        )
+    {
+        return Err(ClientError(
+            "Bluetooth pairing response did not match the selected device".to_owned(),
         ));
     }
     print_json(body)
@@ -1282,7 +1321,8 @@ fn default_recipe_dir() -> PathBuf {
 }
 
 fn help_text() -> &'static str {
-    "keyctl [--url http://127.0.0.1:8042] [--token-file PATH] <command>\n  devices | list | status [DEVICE]  (exact selected-device status when DEVICE is given)\n  capabilities  (read local daemon capabilities)\n  mcp [--device UUID] [--source NAME_OR_ID]  (stdio agent KVM tools; mcp --help)\n  capture list  (local HDMI/UVC video devices; no daemon)\n  capture frame --out PATH [--source NAME_OR_ID] [--size WxH] [--scale WxH]\n  capture --help  (privacy, camera permissions, timeout and exit codes)\n  file DEVICE PATH  (publish one read-only MESSAGE.TXT)\n  files DEVICE PATH...  (replace USB drive with 1..16 named files, 256 KiB total; requires v2 firmware)\n  file-status DEVICE  (list files on v2 firmware)\n  file-clear DEVICE  (clear whole USB file set)\n  keys  (local machine-readable canonical key registry and aliases such as COMMAND/CMD, OPTION/OPT)\n  secure-text DEVICE_UUID [--wake none|mouse|mac-login]  (request a masked, expiring human dialog here; no text in arguments/stdin)\n  type DEVICE [--key-gap-ms N] [--key-down-ms N] [--send-after-seconds N] [--detach]\n  type --help  (text is read only from stdin)\n  stream DEVICE --input FILE [--validate]  (unbounded file-backed text stream)\n  stream --help\n  actions DEVICE  (JSON is read from stdin)\n  sequence DEVICE [--input json] [--detach]  (JSON is read from stdin)\n  sequence --help | --example | --validate  (local; no device contact)\n  input-sequence DEVICE [--input PATH] [--detach]\n  input-sequence --describe | --validate [--input PATH]  (local; no device contact)\n  routine list | run DEVICE NAME | save PATH [--replace] | validate NAME  (shared recipes; routine --help)\n  recipe --help | --example  (local; no device contact)\n  recipe list | inspect NAME | validate NAME | validate --input PATH  (local saved sequences; no device contact)\n  recipe import PATH [--replace]  (validate and save; the only library writer)\n  recipe run DEVICE NAME [--unsupported reject|replace] [--detach]  (parameters: one JSON object on stdin)\n  local-status --owner-kit PATH [--device UUID]  (direct USB; exact UUID for multi-device kits; password from stdin)\n  local-probe --owner-kit PATH [--device UUID] [--samples N]  (read-only USB probe metadata; passphrase from stdin)\n  local-recover --owner-kit PATH [--device UUID] ACTION  (exact USB stick; password from stdin; restart-network|forget-bluetooth|cancel-enrollment|usb-hid|ble-hid|reboot; some actions restart the stick; UNKNOWN is never retried automatically)\n  output-mode DEVICE [usb-hid|ble-hid]  (read or persist output; a change restarts the stick)\n  display-orientation DEVICE [normal|rotated-180]  (read or persist LCD orientation; a change restarts the stick)\n  screen-power DEVICE [on|off]  (read or persist live LCD power; on lights for 60 s after activity, BOOT or another on, then sleeps)\n  maintenance DEVICE begin|finish  (pause/resume exact local stick around direct USB policy work)\n  forget-bluetooth DEVICE  (forget Bluetooth keyboard output bond; distinct from USB local-recover forget-bluetooth; restarts into pairing)\n  arm DEVICE [command-scoped|temporary|always-ready]\n  disarm DEVICE\n  cancel DEVICE [COMMAND_ID]\n  outcome DEVICE COMMAND_ID\n  events"
+    "keyctl [--url http://127.0.0.1:8042] [--token-file PATH] <command>\n  devices | list | status [DEVICE]  (exact selected-device status when DEVICE is given)\n  capabilities  (read local daemon capabilities)\n  mcp [--device UUID] [--source NAME_OR_ID]  (stdio agent KVM tools; mcp --help)\n  capture list  (local HDMI/UVC video devices; no daemon)\n  capture frame --out PATH [--source NAME_OR_ID] [--size WxH] [--scale WxH]\n  capture --help  (privacy, camera permissions, timeout and exit codes)\n  file DEVICE PATH  (publish one read-only MESSAGE.TXT)\n  files DEVICE PATH...  (replace USB drive with 1..16 named files, 256 KiB total; requires v2 firmware)\n  file-status DEVICE  (list files on v2 firmware)\n  file-clear DEVICE  (clear whole USB file set)\n  keys  (local machine-readable canonical key registry and aliases such as COMMAND/CMD, OPTION/OPT)\n  secure-text DEVICE_UUID [--wake none|mouse|mac-login]  (request a masked, expiring human dialog here; no text in arguments/stdin)\n  type DEVICE [--key-gap-ms N] [--key-down-ms N] [--send-after-seconds N] [--detach]\n  type --help  (text is read only from stdin)\n  stream DEVICE --input FILE [--validate]  (unbounded file-backed text stream)\n  stream --help\n  actions DEVICE  (JSON is read from stdin)\n  sequence DEVICE [--input json] [--detach]  (JSON is read from stdin)\n  sequence --help | --example | --validate  (local; no device contact)\n  input-sequence DEVICE [--input PATH] [--detach]\n  input-sequence --describe | --validate [--input PATH]  (local; no device contact)\n  routine list | run DEVICE NAME | save PATH [--replace] | validate NAME  (shared recipes; routine --help)\n  recipe --help | --example  (local; no device contact)\n  recipe list | inspect NAME | validate NAME | validate --input PATH  (local saved sequences; no device contact)\n  recipe import PATH [--replace]  (validate and save; the only library writer)\n  recipe run DEVICE NAME [--unsupported reject|replace] [--detach]  (parameters: one JSON object on stdin)\n  local-status --owner-kit PATH [--device UUID]  (direct USB; exact UUID for multi-device kits; password from stdin)\n  local-probe --owner-kit PATH [--device UUID] [--samples N]  (read-only USB probe metadata; passphrase from stdin)\n  local-recover --owner-kit PATH [--device UUID] ACTION  (exact USB stick; password from stdin; restart-network|forget-bluetooth|cancel-enrollment|usb-hid|ble-hid|reboot; some actions restart the stick; UNKNOWN is never retried automatically)\n  output-mode DEVICE [usb-hid|ble-hid]  (read or persist output; a change restarts the stick)\n  display-orientation DEVICE [normal|rotated-180]  (read or persist LCD orientation; a change restarts the stick)\n  screen-power DEVICE [on|off]  (read or persist live LCD power; on lights for 60 s after activity, BOOT or another on, then sleeps)\n  maintenance DEVICE begin|finish  (pause/resume exact local stick around direct USB policy work)\n  ble-pairing DEVICE [--code 123456]  (read Bluetooth keyboard pairing state; --code enters the 6-digit code the pairing computer shows)
+  forget-bluetooth DEVICE  (forget Bluetooth keyboard output bond; distinct from USB local-recover forget-bluetooth; restarts into pairing)\n  arm DEVICE [command-scoped|temporary|always-ready]\n  disarm DEVICE\n  cancel DEVICE [COMMAND_ID]\n  outcome DEVICE COMMAND_ID\n  events"
 }
 
 fn run_local_helper(args: &[String]) -> u8 {
@@ -3231,6 +3271,19 @@ mod tests {
     }
 
     #[test]
+    fn ble_pairing_cli_rejects_mismatched_response_before_printing() {
+        let good = r#"{"schema":"keyferry.ble-pairing.v1","device_id":"device-1","output_mode":"ble-hid","state":"entering-code"}"#;
+        assert!(print_ble_pairing_response(good, "device-1").is_ok());
+        for response in [
+            r#"{"schema":"keyferry.ble-pairing.v1","device_id":"device-2","output_mode":"ble-hid","state":"paired"}"#,
+            r#"{"schema":"keyferry.ble-pairing.v1","device_id":"device-1","output_mode":"ble-hid","state":"pairing"}"#,
+            r#"{"schema":"keyferry.ble-pairing.v1","device_id":"device-1","output_mode":"other","state":"paired"}"#,
+        ] {
+            assert!(print_ble_pairing_response(response, "device-1").is_err());
+        }
+    }
+
+    #[test]
     fn screen_power_cli_rejects_mismatched_response_before_printing() {
         for response in [
             r#"{"schema":"wrong","device_id":"device-1","active":"on","stored":"off","available":true}"#,
@@ -3471,6 +3524,7 @@ mod tests {
             "capabilities",
             "maintenance",
             "screen-power",
+            "ble-pairing",
             "type",
             "sequence",
             "stream",

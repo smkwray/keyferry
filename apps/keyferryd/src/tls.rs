@@ -2,7 +2,7 @@ use super::{
     BoxFuture, Cancellation, DeviceTransport, DisplayOrientation, OutputMode, OutputTransport,
     PlannedCommand, ProgressHandler, ScreenPower, TransportDiagnostic,
     TransportDisplayOrientationStatus, TransportError, TransportOutcome, TransportOutputModeStatus,
-    TransportProgress, TransportScreenPowerStatus,
+    TransportBlePairingStatus, TransportProgress, TransportScreenPowerStatus,
 };
 use hmac::{Hmac, Mac};
 use keyferry_core::ArmPolicy;
@@ -722,6 +722,10 @@ enum TransportRequest {
         requested: Option<ScreenPower>,
         reply: oneshot::Sender<Result<TransportScreenPowerStatus, TransportError>>,
     },
+    BlePairing {
+        passkey: Option<u32>,
+        reply: oneshot::Sender<Result<TransportBlePairingStatus, TransportError>>,
+    },
     ResetBleHidBond {
         reply: oneshot::Sender<Result<(bool, bool), TransportError>>,
     },
@@ -1381,6 +1385,16 @@ impl DeviceTransport for TlsTransport {
             })
     }
 
+    fn supports_ble_pairing_status(&self) -> bool {
+        self.session_snapshot()
+            .and_then(|snapshot| snapshot.firmware_identity)
+            .is_some_and(|identity| {
+                identity.device_capability_mask
+                    & keyferry_protocol::capability::BLE_PAIRING_STATUS_V1
+                    != 0
+            })
+    }
+
     fn supports_ble_hid_bond_reset(&self) -> bool {
         self.session_snapshot()
             .and_then(|snapshot| snapshot.firmware_identity)
@@ -1537,6 +1551,29 @@ impl DeviceTransport for TlsTransport {
             let (reply, response) = oneshot::channel();
             if sender
                 .send(TransportRequest::ScreenPower { requested, reply })
+                .await
+                .is_err()
+            {
+                return Err(TransportError::AcceptedButLost);
+            }
+            response
+                .await
+                .unwrap_or(Err(TransportError::AcceptedButLost))
+        })
+    }
+
+    fn ble_pairing_status<'a>(
+        &'a self,
+        passkey: Option<u32>,
+    ) -> BoxFuture<'a, Result<TransportBlePairingStatus, TransportError>> {
+        Box::pin(async move {
+            let sender = self.inner.session.lock().await.clone();
+            let Some(sender) = sender else {
+                return Err(TransportError::LostBeforeAccept);
+            };
+            let (reply, response) = oneshot::channel();
+            if sender
+                .send(TransportRequest::BlePairing { passkey, reply })
                 .await
                 .is_err()
             {
@@ -2031,6 +2068,22 @@ async fn connection_actor<IO>(
             }
             TransportRequest::ScreenPower { requested, reply } => {
                 match send_screen_power_request(&mut stream, &mut next_sequence, requested).await {
+                    Ok(status) => {
+                        let _ = reply.send(Ok(status));
+                    }
+                    Err(TlsTransportError::DeviceRejected) => {
+                        let _ = reply.send(Err(TransportError::ControlRejected));
+                    }
+                    Err(_) => {
+                        let _ = reply.send(Err(TransportError::AcceptedButLost));
+                        fail_connection(&transport, &mut stream, next_sequence, actor_session_id)
+                            .await;
+                        return;
+                    }
+                }
+            }
+            TransportRequest::BlePairing { passkey, reply } => {
+                match send_ble_pairing_request(&mut stream, &mut next_sequence, passkey).await {
                     Ok(status) => {
                         let _ = reply.send(Ok(status));
                     }
@@ -3258,6 +3311,49 @@ where
         stored,
         available,
     })
+}
+
+async fn send_ble_pairing_request<IO>(
+    stream: &mut IO,
+    next_sequence: &mut u32,
+    passkey: Option<u32>,
+) -> Result<TransportBlePairingStatus, TlsTransportError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let sequence = *next_sequence;
+    if sequence == u32::MAX {
+        return Err(TlsTransportError::Protocol(
+            "network sequence exhausted".to_owned(),
+        ));
+    }
+    let (message_type, payload) = passkey.map_or_else(
+        || (keyferry_protocol::message::GET_BLE_PAIRING, Vec::new()),
+        |passkey| {
+            (
+                keyferry_protocol::message::SET_BLE_PASSKEY,
+                passkey.to_le_bytes().to_vec(),
+            )
+        },
+    );
+    send_frame(stream, Frame::v1(message_type, sequence, payload)).await?;
+    *next_sequence += 1;
+    let frame = read_frame(stream).await?;
+    if frame.sequence != sequence {
+        return Err(TlsTransportError::Protocol(
+            "Bluetooth pairing response sequence does not match its request".to_owned(),
+        ));
+    }
+    if frame.message_type == keyferry_protocol::message::ERROR {
+        return Err(TlsTransportError::DeviceRejected);
+    }
+    if frame.message_type != keyferry_protocol::message::BLE_PAIRING_STATUS {
+        return Err(TlsTransportError::Protocol(
+            "Bluetooth pairing response has the wrong message type".to_owned(),
+        ));
+    }
+    TransportBlePairingStatus::from_payload(&frame.payload)
+        .map_err(|error| TlsTransportError::Protocol(error.to_owned()))
 }
 
 async fn send_route_proof_request<IO>(

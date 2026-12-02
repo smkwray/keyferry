@@ -1748,7 +1748,7 @@ enum Op {
 }
 
 impl Op {
-    /// Recognizes device-state, command, and screen-power routes. Other configuration,
+    /// Recognizes device-state, command, screen-power and Bluetooth-pairing routes. Other configuration,
     /// maintenance, handoff, and event routes are never forwarded.
     fn classify(method: &Method, path: &str) -> Option<Self> {
         let rest = path.strip_prefix("/v1/devices")?;
@@ -1791,6 +1791,7 @@ impl Op {
             }),
             ["type"] if post => command(CommandKind::Type),
             ["screen-power"] if get || post => control("screen-power"),
+            ["ble-pairing"] if get || post => control("ble-pairing"),
             ["file"] if get || post || method == Method::DELETE => Some(Self::File {
                 device: device.clone(),
                 method: method.clone(),

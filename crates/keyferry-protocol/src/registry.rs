@@ -187,6 +187,7 @@ pub mod message {
     pub const ERROR: u8 = 0x21;
     pub const LEGACY_USB_STATUS_RESERVED: u8 = 0x22;
     pub const BLE_PAIRING_STATUS: u8 = 0x23;
+    pub const SET_BLE_PASSKEY: u8 = 0x24;
     pub const AUTH_CHALLENGE: u8 = 0x40;
     pub const AUTH_RESPONSE: u8 = 0x41;
     pub const SESSION_READY: u8 = 0x42;

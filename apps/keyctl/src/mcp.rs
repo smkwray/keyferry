@@ -395,6 +395,7 @@ fn tools() -> Vec<Value> {
     add("find_text","Local OCR line boxes in screenshot pixels, optional case-insensitive substring query. No persistence/logging; Windows only.",json!({"query":{"type":"string","maxLength":256}}),&[],true);
     add("calibrate","Move pointer at safe known positions, prove capture binding, fit geometry and verify an independent probe. Masks small animations learned while stationary; waits up to 3 s per probe and reports measured latency_ms. Persists only geometry. Use an approved harmless target. mode:\"screen\" never moves the pointer: it binds from the visible video area (bars excluded), reusing a saved probe fit for this stick/source when it still matches; use it on targets where probing is not allowed. A new session or stick sends no pointer input until cursor_x/cursor_y give the cursor tip seen in a fresh screenshot (inside the active video); pointer tools then glide from there.",json!({"mode":{"type":"string","enum":["probe","screen"],"default":"probe"},"cursor_x":pixel,"cursor_y":pixel}),&[],false);
     add("status","Authenticated device/armed state, pointer capability, capture restart status, current/persisted geometry binding and whether the pointer position is known.",json!({}),&[],true);
+    add("ble_pairing","Selected stick's Bluetooth keyboard pairing state. When state is entering-code, the pairing computer shows a 6-digit code: read it from that screen and pass it as code to complete pairing without anyone at the stick. Never retry a code automatically.",json!({"code":{"type":"string","pattern":"^[0-9]{6}$"}}),&[],false);
     add(
         "list_devices",
         "List authorized sticks and authenticated routes.",
@@ -1058,6 +1059,24 @@ impl<F: FrameSource, O: Ocr> Server<F, O> {
                 "binding_verified_this_session":self.bound_generation.is_some(),"pointer_position_known":self.pointer.is_some(),"geometry":self.geometry,"ocr":self.frames.status().get("ocr").cloned().unwrap_or_else(||json!(if cfg!(windows){"windows-native"}else{"unsupported"}))}),
                 false,
             ));
+        }
+        if name == "ble_pairing" {
+            selection?;
+            let path = format!("/v1/devices/{}/ble-pairing", self.device);
+            let Some(code) = args["code"].as_str() else {
+                return self.get_json(&path).map(|v| tool_result(v, false));
+            };
+            let body = json!({ "code": code }).to_string();
+            let response = self
+                .client()?
+                .request_raw("POST", &path, Some(&body))
+                .map_err(|_| failure("daemon.unavailable"))?;
+            if response.status >= 400 {
+                return Err(failure(&super::http_error_code(&response)));
+            }
+            return serde_json::from_str(&response.body)
+                .map(|v| tool_result(v, false))
+                .map_err(|_| failure("protocol.invalid_response"));
         }
         if [
             "calibrate",

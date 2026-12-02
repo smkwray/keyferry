@@ -67,6 +67,7 @@ Save reusable sequences as recipes ([format](../../protocol/recipe-v1.md)). Reci
 | Screen | `keyctl screen-power DEVICE [on\|off]` | Without a value, reads the active and saved state. A change applies live and persists. |
 | Screen rotation | `keyctl display-orientation DEVICE [normal\|rotated-180]` | A change restarts the board. |
 | Keyboard output | `keyctl output-mode DEVICE [usb-hid\|ble-hid]` | Where keystrokes go. A change restarts the board. |
+| Bluetooth pairing | `keyctl ble-pairing DEVICE [--code 123456]` | Reads the pairing state. When it is `entering-code`, the computer being paired shows a 6-digit code; `--code` enters it for the board, so no one needs to be at the board. Agents use the `ble_pairing` MCP tool. |
 | Forget keyboard pairing | `keyctl forget-bluetooth DEVICE` | Forgets the bonded Bluetooth target and restarts pairing. |
 | Release held input | `keyctl disarm DEVICE` | Releases input and disarms. `cancel DEVICE` stops active work. |
 | USB status | `keyctl local-status --owner-kit PATH --device UUID` | Over USB with the owner password; safety and network metadata, never Wi-Fi passwords. |

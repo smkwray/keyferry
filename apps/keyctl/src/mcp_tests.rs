@@ -103,7 +103,7 @@ fn dispatch_lifecycle_schema_and_duplicate_id_no_replay() {
             &c,
         )
         .unwrap();
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 21);
     for tool in tools() {
         assert!(
             validate(&json!({}), &tool["inputSchema"])
@@ -670,6 +670,7 @@ fn no_argument_options_and_unselected_action_errors_are_clear() {
         "select_device",
         "list_capture_sources",
         "select_capture_source",
+        "ble_pairing",
     ] {
         assert!(listed.iter().any(|t| t["name"] == name));
     }
