@@ -149,6 +149,10 @@ messages:
     id: 0x1E
     transport: network
     direction: host-to-device
+  - name: GET_BLE_PAIRING
+    id: 0x1F
+    transport: network
+    direction: host-to-device
   - name: ACK
     id: 0x20
     transport: session
@@ -161,6 +165,10 @@ messages:
     id: 0x22
     transport: reserved
     direction: none
+  - name: BLE_PAIRING_STATUS
+    id: 0x23
+    transport: network
+    direction: device-to-host
   - name: AUTH_CHALLENGE
     id: 0x40
     transport: network
@@ -730,6 +738,8 @@ capabilities:
     bit: 0x08000000
   - name: ENDPOINT_REJECT_DIAGNOSTICS_V1
     bit: 0x10000000
+  - name: BLE_PAIRING_STATUS_V1
+    bit: 0x20000000
 
 output_modes:
   - name: USB_HID

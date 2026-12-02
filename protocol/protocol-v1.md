@@ -174,6 +174,18 @@ On is attention-lit, to limit LCD retention and OLED wear: the panel lights at b
 the image steps through a 2-pixel orbit every 30 seconds. Off keeps the panel asleep. Active power
 reports the applied preference, not whether the panel is lit at that moment.
 
+## Bluetooth pairing status
+
+Capability `BLE_PAIRING_STATUS_V1` (`0x20000000`) lets the controller read the Bluetooth keyboard
+pairing code, so a board without a screen can pair. `GET_BLE_PAIRING` (`0x1F`) has an empty payload
+and is read-only; it is accepted from an authenticated device in any command state.
+`BLE_PAIRING_STATUS` (`0x23`) is a correlated six-byte response: output mode (`0x01` USB HID or
+`0x02` Bluetooth HID), pairing state (`0x00` not in Bluetooth mode, `0x01` waiting for a host to pair,
+`0x02` paired and ready), then the 6-digit passkey as a little-endian `u32` (`0` to `999999`). The
+passkey is nonzero only while the state is `0x01`; the target host asks for it during pairing. Unknown
+values or lengths are protocol faults. The passkey travels only inside the owner-authenticated TLS
+link and is never logged.
+
 ## Targeted gateway handoff
 
 Capability `TARGETED_GATEWAY_HANDOFF_V1` (`0x00200000`) denotes the complete transaction below.

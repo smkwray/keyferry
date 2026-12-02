@@ -169,9 +169,11 @@ enum class MessageType : std::uint8_t {
   kGetScreenPower = 0x1C,
   kScreenPowerStatus = 0x1D,
   kSetScreenPower = 0x1E,
+  kGetBlePairing = 0x1F,
   kAck = 0x20,
   kError = 0x21,
   kLegacyUsbStatusReserved = 0x22,
+  kBlePairingStatus = 0x23,
   kAuthChallenge = 0x40,
   kAuthResponse = 0x41,
   kSessionReady = 0x42,
@@ -375,6 +377,7 @@ enum class Capability : std::uint32_t {
   kUsbFileSetV2 = 0x04000000,
   kPointerExtendedV1 = 0x08000000,
   kEndpointRejectDiagnosticsV1 = 0x10000000,
+  kBlePairingStatusV1 = 0x20000000,
 };
 
 enum class OutputMode : std::uint8_t {

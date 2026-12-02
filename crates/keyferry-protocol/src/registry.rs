@@ -182,9 +182,11 @@ pub mod message {
     pub const GET_SCREEN_POWER: u8 = 0x1C;
     pub const SCREEN_POWER_STATUS: u8 = 0x1D;
     pub const SET_SCREEN_POWER: u8 = 0x1E;
+    pub const GET_BLE_PAIRING: u8 = 0x1F;
     pub const ACK: u8 = 0x20;
     pub const ERROR: u8 = 0x21;
     pub const LEGACY_USB_STATUS_RESERVED: u8 = 0x22;
+    pub const BLE_PAIRING_STATUS: u8 = 0x23;
     pub const AUTH_CHALLENGE: u8 = 0x40;
     pub const AUTH_RESPONSE: u8 = 0x41;
     pub const SESSION_READY: u8 = 0x42;
@@ -411,6 +413,7 @@ pub mod capability {
     pub const USB_FILE_SET_V2: u32 = 0x04000000;
     pub const POINTER_EXTENDED_V1: u32 = 0x08000000;
     pub const ENDPOINT_REJECT_DIAGNOSTICS_V1: u32 = 0x10000000;
+    pub const BLE_PAIRING_STATUS_V1: u32 = 0x20000000;
 }
 
 pub mod output_mode {
