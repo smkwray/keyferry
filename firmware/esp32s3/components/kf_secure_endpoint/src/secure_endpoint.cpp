@@ -36,6 +36,10 @@ std::uint32_t FirmwareCapabilityMask(const FirmwareIdentity& identity) {
               ? static_cast<std::uint32_t>(
                     protocol::Capability::kScreenPowerV1)
               : 0U) |
+         (identity.ble_pairing_status_v1
+              ? static_cast<std::uint32_t>(
+                    protocol::Capability::kBlePairingStatusV1)
+              : 0U) |
          (identity.local_management_v1
               ? static_cast<std::uint32_t>(
                     protocol::Capability::kLocalManagementV1)
@@ -541,7 +545,8 @@ bool EndpointSession::HandleAuthenticated(const protocol::DecodedFrame& frame) {
              type == protocol::MessageType::kGetDisplayOrientation ||
              type == protocol::MessageType::kSetDisplayOrientation ||
              type == protocol::MessageType::kGetScreenPower ||
-             type == protocol::MessageType::kSetScreenPower) {
+             type == protocol::MessageType::kSetScreenPower ||
+             type == protocol::MessageType::kGetBlePairing) {
     // A settings request the runtime cannot take now (output not neutral, a status still
     // queued) is a correlated rejection the host reports, not a reason to drop the link.
     handled = effects_.AuthenticatedFrame(epoch_, frame) ||

@@ -35,6 +35,7 @@ struct FirmwareIdentity {
   bool targeted_gateway_transfer_v1{};
   bool display_orientation_v1{};
   bool screen_power_v1{};
+  bool ble_pairing_status_v1{};
   bool local_management_v1{};
   bool usb_file_handoff_v1{};
   bool usb_file_set_v2{};

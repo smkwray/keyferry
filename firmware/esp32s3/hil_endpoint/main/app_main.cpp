@@ -510,6 +510,14 @@ struct PendingDisplayOrientationStatus {
   bool restart_after_send{};
 };
 
+struct PendingBlePairingStatus {
+  std::uint32_t sequence{};
+  keyferry::protocol::OutputMode mode{keyferry::protocol::OutputMode::kUsbHid};
+  std::uint8_t state{};
+  std::uint32_t passkey{};
+  bool available{};
+};
+
 struct PendingScreenPowerStatus {
   std::uint32_t sequence{};
   keyferry::protocol::ScreenPower active{keyferry::protocol::ScreenPower::kOn};
@@ -778,6 +786,18 @@ class HilRuntime final : public keyferry::transport::Delegate,
               frame.sequence, requested, true,
               requested != display_orientation_};
         }
+      } else if (!kX4Classic && type == keyferry::protocol::MessageType::kGetBlePairing) {
+        // Read-only: lets a controller show the pairing code of a board without a screen.
+        handled = frame.payload_length == 0 && !pending_ble_pairing_status_.available;
+        if (handled) {
+          PendingBlePairingStatus pending{frame.sequence, output_mode_, 0, 0, true};
+          if (output_mode_ == keyferry::protocol::OutputMode::kBleHid) {
+            const auto ble_status = ble_hid_.status();
+            pending.state = ble_status.ready ? 2U : 1U;
+            pending.passkey = ble_status.ready ? 0U : ble_status.passkey % 1000000U;
+          }
+          pending_ble_pairing_status_ = pending;
+        }
       } else if (!kX4Classic && type == keyferry::protocol::MessageType::kGetScreenPower) {
         handled = frame.payload_length == 0 &&
                   !pending_screen_power_status_.available;
@@ -911,6 +931,12 @@ class HilRuntime final : public keyferry::transport::Delegate,
         Unlock();
       }
       return true;
+    }
+    if (pending_ble_pairing_status_.available) {
+      const auto pending = pending_ble_pairing_status_;
+      pending_ble_pairing_status_ = {};
+      Unlock();
+      return SendBlePairingStatus(pending);
     }
     if (pending_screen_power_status_.available) {
       const auto pending = pending_screen_power_status_;
@@ -1778,6 +1804,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
     pending_bond_reset_status_ = {};
     pending_display_orientation_status_ = {};
     pending_screen_power_status_ = {};
+    pending_ble_pairing_status_ = {};
 #if defined(KEYFERRY_FILE_HANDOFF)
     pending_file_status_ = {};
     pending_file_set_status_ = {};
@@ -1873,6 +1900,25 @@ class HilRuntime final : public keyferry::transport::Delegate,
                keyferry::protocol::kMajor, keyferry::protocol::kMinor,
                static_cast<std::uint8_t>(keyferry::protocol::MessageType::
                                              kDisplayOrientationStatus),
+               0, pending.sequence, payload.data(), payload.size(), wire.data(),
+               wire.size(), &wire_length) ==
+               keyferry::protocol::CodecError::kOk &&
+           transport_->SendTls(wire.data(), wire_length);
+  }
+
+  bool SendBlePairingStatus(const PendingBlePairingStatus& pending) {
+    const std::array<std::uint8_t, 6> payload{
+        static_cast<std::uint8_t>(pending.mode), pending.state,
+        static_cast<std::uint8_t>(pending.passkey),
+        static_cast<std::uint8_t>(pending.passkey >> 8),
+        static_cast<std::uint8_t>(pending.passkey >> 16),
+        static_cast<std::uint8_t>(pending.passkey >> 24)};
+    std::array<std::uint8_t, keyferry::endpoint::kMaxWireFrame> wire{};
+    std::size_t wire_length = 0;
+    return keyferry::protocol::EncodeWireFrame(
+               keyferry::protocol::kMajor, keyferry::protocol::kMinor,
+               static_cast<std::uint8_t>(
+                   keyferry::protocol::MessageType::kBlePairingStatus),
                0, pending.sequence, payload.data(), payload.size(), wire.data(),
                wire.size(), &wire_length) ==
                keyferry::protocol::CodecError::kOk &&
@@ -2002,6 +2048,7 @@ class HilRuntime final : public keyferry::transport::Delegate,
   PendingBondResetStatus pending_bond_reset_status_{};
   PendingDisplayOrientationStatus pending_display_orientation_status_{};
   PendingScreenPowerStatus pending_screen_power_status_{};
+  PendingBlePairingStatus pending_ble_pairing_status_{};
 #if defined(KEYFERRY_FILE_HANDOFF)
   keyferry::file_handoff::Volume* file_volume_{nullptr};
   std::optional<keyferry::file_handoff::Volume> file_volume_storage_{};
@@ -2110,6 +2157,7 @@ keyferry::endpoint::FirmwareIdentity BuildFirmwareIdentity(
   identity.targeted_gateway_transfer_v1 = true;
   identity.display_orientation_v1 = keyferry::board::capabilities.display;
   identity.screen_power_v1 = keyferry::board::capabilities.display;
+  identity.ble_pairing_status_v1 = true;
   identity.local_management_v1 = local_management_ready;
   identity.usb_file_handoff_v1 = file_handoff_ready;
   identity.usb_file_set_v2 = file_handoff_ready;
