@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 
+mod board_flash;
+mod board_setup;
 mod installation_update;
 mod owner_kit;
 mod provisioning_host;
@@ -503,6 +505,7 @@ fn run(
             writeln!(output, "installation credentials issued")
                 .map_err(|_| "could not write status")
         }
+        Some("setup-board") => board_setup::command(&args[1..], input, output),
         Some("change-owner-kit-passphrase")
             if args.len() == 3 && args[1] == "--owner-kit" =>
         {
@@ -576,7 +579,7 @@ fn run(
         }
         Some("--help" | "-h" | "help") => writeln!(
             output,
-            "keyferry-pairing [--bundle PATH] COMMAND\n  create --host-address IP --host-port PORT\n  set-wifi [--replace]  (reads one JSON object from stdin)\n  initialize-recovery\n  validate\n  materialize  (output directory from KEYFERRY_PAIRING_OUTPUT_DIR)\n  status\n  provision\n  migrate-roaming --owner-kit PATH  (reads a passphrase on stdin)\n  update-roaming --owner-kit PATH [--device UUID] --policy PATH  (reads a passphrase on stdin)\n  recover-initial-roaming-policy --owner-kit PATH [--device UUID] --output PATH  (reads a passphrase on stdin)\n  save-roaming-policy --output PATH [--replace]  (reads complete policy JSON)\n  create-owner-kit --output PATH  (reads and confirms a passphrase on stdin)\n  add-owner-device --owner-kit PATH  (reads a passphrase; adds one generated authority)\n  retire-device --owner-kit PATH --device UUID  (one passphrase on stdin; publishes beside the owner kit)\n  list-owner-devices --owner-kit PATH  (reads a passphrase; returns device identifiers only)\n  issue-installation --owner-kit PATH [--device UUID] --output DIRECTORY  (reads a passphrase on stdin)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --output DIR  (one stdin passphrase; offline mint+grant+header)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --x4-receipt FIRST_SESSION_SHA256 --output DIR  (X4 Classic flash storage)
+            "keyferry-pairing [--bundle PATH] COMMAND\n  create --host-address IP --host-port PORT\n  set-wifi [--replace]  (reads one JSON object from stdin)\n  initialize-recovery\n  validate\n  materialize  (output directory from KEYFERRY_PAIRING_OUTPUT_DIR)\n  status\n  provision\n  migrate-roaming --owner-kit PATH  (reads a passphrase on stdin)\n  update-roaming --owner-kit PATH [--device UUID] --policy PATH  (reads a passphrase on stdin)\n  recover-initial-roaming-policy --owner-kit PATH [--device UUID] --output PATH  (reads a passphrase on stdin)\n  save-roaming-policy --output PATH [--replace]  (reads complete policy JSON)\n  create-owner-kit --output PATH  (reads and confirms a passphrase on stdin)\n  add-owner-device --owner-kit PATH  (reads a passphrase; adds one generated authority)\n  retire-device --owner-kit PATH --device UUID  (one passphrase on stdin; publishes beside the owner kit)\n  list-owner-devices --owner-kit PATH  (reads a passphrase; returns device identifiers only)\n  issue-installation --owner-kit PATH [--device UUID] --output DIRECTORY  (reads a passphrase on stdin)\n  setup-board --owner-kit PATH --installation DIR [--board ID] [--replace MAC --port NAME]  (reads one JSON object from stdin; writes firmware to a newly connected board, authorizes this computer and reports progress as JSON lines)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --output DIR  (one stdin passphrase; offline mint+grant+header)\n  prepare-stick --owner-kit PATH --installation DIR --network-bundle DIR --x4-receipt FIRST_SESSION_SHA256 --output DIR  (X4 Classic flash storage)
   prepare-stick --x4-dry-run FIRST_SESSION_SHA256 --output DIR  (synthetic offline storage; no hardware)\n  grant-device-to-installation --owner-kit PATH --device UUID --installation DIR --output DIR\n  materialize-device-bootstrap --owner-kit PATH --device UUID --installation DIR --network-bundle DIR --output DIR\n  change-owner-kit-passphrase --owner-kit PATH  (reads current, new, confirmation)\n  validate-installation --input DIRECTORY\n  revoke-device-from-installation --device UUID --installation DIR --output DIR\n  validate-installation-revocation --existing DIR --candidate DIR --device UUID\n  verify-installation-revoked --input DIR --device UUID\n  validate-installation-upgrade --existing DIR --candidate DIR\n  export-gateway-credential --bundle PATH --port PORT --remote-token-file PATH --output PATH\n  validate-gateway-credential --input PATH\n  install-gateway-credential --input PATH\n  local-status --owner-kit PATH  (reads one passphrase; daemon/network independent)\n  local-status --owner-kit PATH --device UUID  (required for multi-device kits)\n  local-probe --owner-kit PATH [--device UUID] [--samples N]  (read-only USB probe metadata; passphrase from stdin)\n  local-recover --owner-kit PATH ACTION  (restart-network|forget-bluetooth|cancel-enrollment|usb-hid|ble-hid|reboot)\n  local-recover --owner-kit PATH --device UUID ACTION  (required for multi-device kits)\n  bootstrap-status --private-header PATH  (read-only exact-device policy status)\n  bootstrap-roaming --private-header PATH --installation DIR --network-bundle DIR --journal-dir DIR\n  local-status-bootstrap --private-header PATH\n  local-recover-bootstrap --private-header PATH ACTION"
         )
         .map_err(|_| "could not write help"),
@@ -1375,10 +1378,7 @@ fn create_owner_kit(
     if passphrases[0].as_slice() != passphrases[1].as_slice() {
         return Err("owner-kit passphrase confirmation does not match");
     }
-    let mut owner_id = random_array::<16>()?;
-    while owner_id.iter().all(|byte| *byte == 0) {
-        owner_id = random_array::<16>()?;
-    }
+    let owner_id = random_identity()?;
     let bytes = owner_kit::create(
         device_id,
         recovery,
@@ -1400,30 +1400,41 @@ fn add_owner_device_from(
     retirement_source: &Path,
     input: &mut dyn Read,
 ) -> Result<[u8; 16], &'static str> {
+    let passphrases = read_secret_lines(input, 1)?;
+    let device_id = random_identity()?;
+    insert_owner_device(
+        owner_kit_path,
+        retirement_source,
+        device_id,
+        &passphrases[0],
+    )?;
+    Ok(device_id)
+}
+
+fn insert_owner_device(
+    owner_kit_path: &Path,
+    retirement_source: &Path,
+    device_id: [u8; 16],
+    passphrase: &[u8],
+) -> Result<(), &'static str> {
     let _authority = lock_owner_kit(owner_kit_path)?;
     let metadata =
         fs::symlink_metadata(owner_kit_path).map_err(|_| "owner-kit file is absent or invalid")?;
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
         return Err("owner-kit file must be a regular unlinked file");
     }
-    let passphrases = read_secret_lines(input, 1)?;
-    let mut device_id = random_array::<16>()?;
-    while device_id.iter().all(|byte| *byte == 0) {
-        device_id = random_array::<16>()?;
+    // A stick preparation leaves this marker when it needs reconciling. This update needs none of
+    // its own: the kit is replaced in one step under the lock above.
+    if fs::symlink_metadata(owner_kit_path.with_extension("add-device.lock")).is_ok() {
+        return Err("another owner-kit update is active or needs recovery");
     }
-    let mut recovery_secret = random_array::<32>()?;
-    while recovery_secret.iter().all(|byte| *byte == 0) {
-        recovery_secret = random_array::<32>()?;
-    }
-    let lock = owner_kit_path.with_extension("add-device.lock");
-    write_new_owner_only(&lock, b"locked\n")
-        .map_err(|_| "another owner-kit update is active or needs recovery")?;
-    let update_result = (|| {
+    let mut recovery_secret = random_identity::<32>()?;
+    let result = (|| {
         let original = read_bounded(owner_kit_path, OWNER_KIT_MAX_BYTES)
             .map_err(|_| "owner-kit file is absent or invalid")?;
         let changed = owner_kit::add_device(
             &original,
-            passphrases[0].as_slice(),
+            passphrase,
             device_id,
             recovery_secret,
             random_array::<16>()?,
@@ -1434,12 +1445,7 @@ fn add_owner_device_from(
         replace_private_durable(owner_kit_path, &changed)
     })();
     recovery_secret.zeroize();
-    let unlock_result = remove_private_durable(&lock);
-    match (update_result, unlock_result) {
-        (Ok(()), Ok(())) => Ok(device_id),
-        (Ok(()), Err(_)) => Err("owner device added but its update lock could not be removed"),
-        (Err(error), _) => Err(error),
-    }
+    result
 }
 
 fn list_owner_devices(
@@ -2828,6 +2834,23 @@ fn write_replace_private(path: &Path, bytes: &[u8]) -> Result<(), &'static str> 
     Ok(())
 }
 
+/// Publishes a new private file in one step. It never replaces a file that is already there.
+fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    let temporary = path.with_file_name(format!(".keyferry-{}.tmp", hex(&random_array::<8>()?)));
+    write_new_owner_only(&temporary, bytes)?;
+    #[cfg(windows)]
+    let result = rename_private_durable(&temporary, path);
+    // Renaming would replace an existing file here; adding a second name does not.
+    #[cfg(unix)]
+    let result = fs::hard_link(&temporary, path)
+        .map_err(|_| "could not publish private file")
+        .and_then(|()| remove_private_durable(&temporary));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
 fn replace_private_durable(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     let parent = path
         .parent()
@@ -2987,6 +3010,16 @@ fn random_array<const N: usize>() -> Result<[u8; N], &'static str> {
     let mut bytes = [0_u8; N];
     getrandom::fill(&mut bytes).map_err(|_| "secure random generation failed")?;
     Ok(bytes)
+}
+
+/// Random bytes that are never the reserved all-zero value.
+fn random_identity<const N: usize>() -> Result<[u8; N], &'static str> {
+    loop {
+        let value = random_array::<N>()?;
+        if value != [0; N] {
+            return Ok(value);
+        }
+    }
 }
 
 fn uuid_v4(mut bytes: [u8; 16]) -> [u8; 16] {

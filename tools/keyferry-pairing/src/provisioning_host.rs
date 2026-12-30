@@ -45,6 +45,8 @@ const POLICY_AUTH_TAG_OFFSET: usize = 152;
 
 type HmacSha256 = Hmac<Sha256>;
 type Report = [u8; provisioning::REPORT_SIZE];
+/// A configuration slot and a recovery anchor, as they are stored in flash.
+type InitialStorage = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TransportError {
@@ -1411,19 +1413,90 @@ pub(super) fn write_x4_storage(
         },
     };
     let mut material = build_initial_roaming_material(&authority, &wifi)?;
-    let (slot, anchor) = x4_initial_storage(&material, &receipt);
+    let (slot, anchor) = initial_storage(&material, b"keyferry.x4c-provisioning.v1\0", &receipt);
     material.recovery_secret.zeroize();
     material.payload.zeroize();
     write_new_owner_only(&output.join("roaming-slot.bin"), slot.as_slice())?;
     write_new_owner_only(&output.join("anchor.bin"), anchor.as_slice())
 }
 
+/// Adds one network to a saved Wi-Fi list, as its first choice.
+pub(super) fn with_wifi_network(
+    saved: Option<&[u8]>,
+    network: Option<(&str, &str)>,
+) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let mut desired = match saved {
+        Some(saved) => {
+            serde_json::from_slice(saved).map_err(|_| "the saved Wi-Fi list is damaged")?
+        }
+        None => DesiredRoamingPolicy {
+            schema_version: 1,
+            wifi_profiles: Vec::new(),
+            revoked_installation_ids: Vec::new(),
+        },
+    };
+    if let Some((ssid, password)) = network {
+        desired.wifi_profiles.retain(|known| known.ssid != ssid);
+        desired.wifi_profiles.insert(
+            0,
+            DesiredWifiProfile {
+                ssid: ssid.to_owned(),
+                password: password.to_owned(),
+                priority: 0,
+            },
+        );
+        if desired.wifi_profiles.len() > MAX_WIFI_PROFILES {
+            return Err("eight Wi-Fi networks are already saved; remove one first");
+        }
+        for (index, known) in desired.wifi_profiles.iter_mut().enumerate() {
+            known.priority = u8::MAX - index as u8;
+        }
+    }
+    let encoded = Zeroizing::new(
+        serde_json::to_vec(&desired).map_err(|_| "could not encode roaming policy")?,
+    );
+    normalize_roaming_policy(&encoded).map(Zeroizing::new)
+}
+
+pub(super) fn owner_id(
+    kit: &[u8],
+    passphrase: &[u8],
+    device: [u8; 16],
+) -> Result<[u8; 16], &'static str> {
+    Ok(selected_owner_authority(kit, passphrase, Some(device))?.owner_id)
+}
+
+/// The first configuration slot and recovery anchor for a board that starts from flash.
+pub(super) fn board_storage(
+    kit: &[u8],
+    passphrase: &[u8],
+    device: [u8; 16],
+    policy: &[u8],
+) -> Result<InitialStorage, &'static str> {
+    let authority = selected_owner_authority(kit, passphrase, Some(device))?;
+    let desired: DesiredRoamingPolicy =
+        serde_json::from_slice(policy).map_err(|_| "roaming policy input is invalid")?;
+    // The first policy is the successor of "none": sequence one after a zero hash.
+    let none = PolicyIdentity {
+        state: 0,
+        epoch: authority.authority_epoch,
+        sequence: 0,
+        hash: [0; 32],
+    };
+    let mut material = build_successor_material(&authority, &desired, none)?;
+    let storage = initial_storage(&material, b"keyferry.board-setup.v1\0", &random_array()?);
+    material.recovery_secret.zeroize();
+    material.payload.zeroize();
+    Ok(storage)
+}
+
 // The flash envelopes are validated against the firmware's native encoders.
 // The authenticated policy inside is identical to first-boot USB provisioning.
-fn x4_initial_storage(
+fn initial_storage(
     material: &RoamingMaterial,
+    transaction_domain: &[u8],
     receipt: &[u8; 32],
-) -> (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>) {
+) -> InitialStorage {
     const RECOVERY_ANCHOR_BYTES: u16 = 180;
     const SLOT_HEADER_BYTES: u16 = 28;
     let policy = material.payload.as_slice();
@@ -1444,7 +1517,7 @@ fn x4_initial_storage(
     slot.extend_from_slice(policy);
 
     let mut transaction = Sha256::new();
-    transaction.update(b"keyferry.x4c-provisioning.v1\0");
+    transaction.update(transaction_domain);
     transaction.update(receipt);
     transaction.update(material.device_id);
     let mut anchor = Zeroizing::new(Vec::with_capacity(RECOVERY_ANCHOR_BYTES as usize));

@@ -27,6 +27,8 @@ respective Cargo manifests and resolved in `Cargo.lock`.
 | zeroize | 1.9.0 | Best-effort clearing of owner-kit passphrases, derived keys, and decrypted buffers | Apache-2.0 OR MIT | https://crates.io/crates/zeroize/1.9.0 |
 | ureq | 3.4.1 | Bounded HTTPS gateway probing with platform certificate verification | MIT OR Apache-2.0 | https://crates.io/crates/ureq/3.4.1 |
 | hidapi | 2.6.7 | Exact-interface USB HID access for authenticated provisioning | MIT | https://crates.io/crates/hidapi/2.6.7 |
+| espflash | 4.5.0 | Writes firmware to a new board over its USB loader | MIT OR Apache-2.0 | https://crates.io/crates/espflash/4.5.0 |
+| serialport | 4.10.1 | Finds and opens the new board's USB serial port | MPL-2.0 | https://crates.io/crates/serialport/4.10.1 |
 | windows | 0.62.2 | Windows BLE GATT transport for the daemon | MIT OR Apache-2.0 | https://crates.io/crates/windows/0.62.2 |
 | windows-future | 0.3.2 | Cancellation and cleanup of bounded WinRT BLE operations | MIT OR Apache-2.0 | https://crates.io/crates/windows-future/0.3.2 |
 
