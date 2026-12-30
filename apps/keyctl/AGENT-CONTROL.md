@@ -1,8 +1,7 @@
 # Agent screen control
 
 `keyctl mcp` lets an agent see a target's screen through an HDMI capture dongle and act on it
-with the stick's keyboard and pointer. This is the full reference; the
-[README](../../README.md#agent-control) has the overview.
+with the stick's keyboard and pointer. This is the full reference.
 
 ## MCP server
 

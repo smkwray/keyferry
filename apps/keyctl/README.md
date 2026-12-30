@@ -98,7 +98,9 @@ Before a Wi-Fi policy operation over USB, pause the board on the controller that
 Set this up once on each computer authorized for the X4. Create a `retirements` folder beside the
 owner kit in your synced directory. Install or upgrade each controller with the absolute local path
 to that folder. On Windows add `-RetirementDirectory PATH` to `install.ps1`. On macOS add
-`--retirement-directory PATH` to `install.sh`. Upgrades preserve this setting. Only the computer
+`--retirement-directory PATH` to `install.sh`. In a source checkout, those installers are
+`scripts/install_windows_controller.ps1` and `scripts/install_unix_controller.sh`. Upgrades
+preserve this setting. Only the computer
 that signs the retirement needs the owner password.
 
 Find the X4's UUID in `keyctl devices`. On **one** computer, set the owner kit path and UUID, then

@@ -2,6 +2,36 @@
 
 The Keyferry desktop app runs on the controller. It sends text and hotkeys, manages each board's settings and USB files, and opens the secure-text dialog. Closing the app leaves the Keyferry service running.
 
+## Build and install
+
+You need Rust (the version in `rust-toolchain.toml`) and Python 3.11 or newer. From the repository root:
+
+```text
+cargo build --release --locked    # keyferry, keyferryd, keyferry-pairing and keyctl in target/release
+```
+
+Then install for the current user. Without `Apply`, each installer only prints what it would do.
+
+```text
+# Windows
+powershell -File scripts/install_windows_controller.ps1 -Mode Apply `
+  -ControllerExecutable target\release\keyferry.exe -DaemonExecutable target\release\keyferryd.exe `
+  -PairingExecutable target\release\keyferry-pairing.exe -CliExecutable target\release\keyctl.exe
+
+# macOS
+sh scripts/package_macos_app.sh target/release/keyferry target/release/keyferryd \
+  target/release/keyferry-pairing target/release/keyctl Keyferry.app
+sh scripts/install_unix_controller.sh --controller Keyferry.app --mode Apply
+```
+
+`keyctl` is installed next to the app: `%LOCALAPPDATA%\Programs\Keyferry\keyctl.exe` on Windows, `~/Applications/Keyferry.app/Contents/MacOS/keyctl` on macOS. macOS may ask you to [approve the first launch](https://support.apple.com/en-us/102445), and to allow Bluetooth.
+
+To let this computer control a board that is already set up, open Keyferry, choose **Authorize this computer**, pick your owner-kit file, enter the owner password and choose the board. Do this on each computer; never copy one computer's authorization to another.
+
+Boards connect to your computer over the private network, or over a Bluetooth control link while they act as a USB keyboard. Don't pair that link in the system's Bluetooth settings. Your authorized computers can share a board with each other over Tailscale, on TCP ports 18043 and 18044 ([network settings](../keyctl/README.md#controller-network)).
+
+To check changes to the code, run `cargo fetch --locked`, then `python scripts/check.py --strict`, which also needs a C++17 compiler.
+
 ## Send
 
 **Send** shows the board's status, a text box and a hotkey field. Send when it shows **Ready**; **Stop** or Esc cancels active work. The text box and hotkey field clear after sending. **Send a file…** types the contents of a text file instead. Choosing a file this way may add its name to the operating system's recent files; pasting the path avoids that.
