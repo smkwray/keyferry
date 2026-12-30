@@ -167,27 +167,9 @@ struct LocalRecoveryResult {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OwnerDeviceAdded {
-    schema: String,
-    device_id: String,
-    authority_epoch: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct OwnerDevices {
     schema: String,
     device_ids: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeviceBootstrapMaterialized {
-    schema: String,
-    device_id: String,
-    installation_id: String,
-    authority_epoch: u64,
-    private_input_sha256: String,
 }
 
 impl Drop for WifiProfile {
@@ -216,8 +198,16 @@ pub fn default_owner_kit_path(bundle: &Path) -> String {
     env::var_os(OWNER_KIT_ENV)
         .map(PathBuf::from)
         .or_else(|| owner_kit_path_from_bundle(bundle))
+        .or_else(|| Some(new_owner_kit_path()).filter(|path| path.is_file()))
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// Where a new owner's kit is kept: private to this user, beside this computer's own credentials.
+pub fn new_owner_kit_path() -> PathBuf {
+    keyferry::api::default_installation_path()
+        .with_file_name("owner")
+        .join("owner-kit.json")
 }
 
 pub fn default_wifi_policy_path(owner_kit: &Path) -> String {
@@ -469,13 +459,6 @@ fn missing_local_recovery_receipt(action: &str) -> String {
     )
 }
 
-pub struct PreparedSecondDevice {
-    pub device_id: String,
-    pub expanded_installation: PathBuf,
-    pub bootstrap: PathBuf,
-    pub private_input_sha256: String,
-}
-
 /// Returns the canonical device UUIDs the encrypted owner kit can authorize.
 pub fn list_owner_devices(owner_kit: &Path, passphrase: &str) -> Result<Vec<String>, String> {
     validate_local_secret(owner_kit, passphrase)?;
@@ -538,167 +521,6 @@ pub fn authorize_this_computer(
         Some(input.as_slice()),
     )?;
     Ok(())
-}
-
-pub fn prepare_second_device(
-    owner_kit: &Path,
-    passphrase: &str,
-    existing_installation: &Path,
-    network_bundle: &Path,
-) -> Result<PreparedSecondDevice, String> {
-    validate_local_secret(owner_kit, passphrase)?;
-    if !existing_installation.is_dir() {
-        return Err("The current installation credentials are unavailable.".to_owned());
-    }
-    if !network_bundle.is_dir() {
-        return Err("The private network bootstrap bundle is unavailable.".to_owned());
-    }
-    let private_root = owner_kit
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .ok_or_else(|| "The owner-kit directory is unavailable.".to_owned())?;
-    let host = env::var("COMPUTERNAME")
-        .ok()
-        .filter(|value| {
-            !value.is_empty()
-                && value.len() <= 63
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-        .ok_or_else(|| "The local computer name is unavailable.".to_owned())?;
-    let expanded_installation = private_root
-        .join("installations")
-        .join(format!("{host}-multi"));
-    let bootstrap = private_root.join("lilygo-bootstrap");
-    if expanded_installation.exists() || bootstrap.exists() {
-        return Err(
-            "Second-device preparation output already exists; inspect it instead of repeating issuance."
-                .to_owned(),
-        );
-    }
-
-    let owner_kit_text = owner_kit.to_string_lossy();
-    let device_ids = list_owner_devices(owner_kit, passphrase)?;
-    let installed = keyferry_gateway::InstallationCredentials::load(existing_installation)
-        .map_err(|_| "The current installation credentials are invalid.".to_owned())?;
-    let installed_device_id = format_uuid_bytes(&installed.device_id());
-    if !device_ids
-        .iter()
-        .any(|device_id| device_id == &installed_device_id)
-    {
-        return Err(
-            "The owner kit does not match this computer's installed Keyferry identity.".to_owned(),
-        );
-    }
-    let candidates = device_ids
-        .iter()
-        .filter(|device_id| device_id.as_str() != installed_device_id.as_str())
-        .cloned()
-        .collect::<Vec<_>>();
-    let added: OwnerDeviceAdded = match candidates.as_slice() {
-        [] => {
-            let input = secret_line(passphrase);
-            let added_text = run_helper_inner(
-                None,
-                &["add-owner-device", "--owner-kit", owner_kit_text.as_ref()],
-                Some(input.as_slice()),
-            )?;
-            serde_json::from_str(&added_text)
-                .map_err(|_| "The device issuance response was invalid.".to_owned())?
-        }
-        [device_id] => OwnerDeviceAdded {
-            schema: "keyferry.owner-device-added.v1".to_owned(),
-            device_id: device_id.clone(),
-            authority_epoch: 1,
-        },
-        _ => return Err(
-            "The owner kit has multiple unassigned devices; preparation cannot choose one safely."
-                .to_owned(),
-        ),
-    };
-    if added.schema != "keyferry.owner-device-added.v1"
-        || added.authority_epoch != 1
-        || !canonical_uuid(&added.device_id)
-    {
-        return Err("The device issuance response was invalid.".to_owned());
-    }
-
-    let installation_text = existing_installation.to_string_lossy();
-    let expanded_text = expanded_installation.to_string_lossy();
-    let input = secret_line(passphrase);
-    let grant = run_helper_inner(
-        None,
-        &[
-            "grant-device-to-installation",
-            "--owner-kit",
-            owner_kit_text.as_ref(),
-            "--device",
-            &added.device_id,
-            "--installation",
-            installation_text.as_ref(),
-            "--output",
-            expanded_text.as_ref(),
-        ],
-        Some(input.as_slice()),
-    )
-    .map_err(|error| {
-        format!(
-            "Device {} was issued, but its installation grant failed: {error}. Do not add another device.",
-            added.device_id
-        )
-    })?;
-    if grant.trim() != "device grant added to existing installation identity" {
-        return Err(format!(
-            "Device {} was issued, but its installation grant response was invalid. Do not add another device.",
-            added.device_id
-        ));
-    }
-
-    let network_text = network_bundle.to_string_lossy();
-    let bootstrap_text = bootstrap.to_string_lossy();
-    let input = secret_line(passphrase);
-    let materialized_text = run_helper_inner(
-        None,
-        &[
-            "materialize-device-bootstrap",
-            "--owner-kit",
-            owner_kit_text.as_ref(),
-            "--device",
-            &added.device_id,
-            "--installation",
-            expanded_text.as_ref(),
-            "--network-bundle",
-            network_text.as_ref(),
-            "--output",
-            bootstrap_text.as_ref(),
-        ],
-        Some(input.as_slice()),
-    )
-    .map_err(|error| {
-        format!(
-            "Device {} and its installation grant were created, but firmware preparation failed: {error}. Do not add another device.",
-            added.device_id
-        )
-    })?;
-    let materialized: DeviceBootstrapMaterialized = serde_json::from_str(&materialized_text)
-        .map_err(|_| "The firmware preparation response was invalid.".to_owned())?;
-    if materialized.schema != "keyferry.device-bootstrap-materialized.v1"
-        || materialized.device_id != added.device_id
-        || materialized.authority_epoch != added.authority_epoch
-        || materialized.installation_id.len() != 32
-        || !is_lower_hex(&materialized.installation_id)
-        || materialized.private_input_sha256.len() != 64
-        || !is_lower_hex(&materialized.private_input_sha256)
-    {
-        return Err("The firmware preparation response was invalid.".to_owned());
-    }
-    Ok(PreparedSecondDevice {
-        device_id: added.device_id,
-        expanded_installation,
-        bootstrap,
-        private_input_sha256: materialized.private_input_sha256,
-    })
 }
 
 fn canonical_uuid(value: &str) -> bool {
@@ -1155,7 +977,7 @@ fn run_helper_capture(
     Ok(output)
 }
 
-fn helper_path() -> Result<PathBuf, String> {
+pub fn helper_path() -> Result<PathBuf, String> {
     if let Some(path) = env::var_os(PAIRING_EXE_ENV).map(PathBuf::from) {
         return Ok(path);
     }

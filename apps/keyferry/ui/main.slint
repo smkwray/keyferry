@@ -564,6 +564,116 @@ component AuthorizeForm inherits VerticalLayout {
     }
 }
 
+component SetupForm inherits VerticalLayout {
+    in-out property <string> owner-kit-path;
+    in property <bool> owner-kit-found;
+    // This computer already has an owner, so it needs that owner's kit rather than a new one.
+    in property <bool> owner-kit-needed;
+    in-out property <string> password;
+    in-out property <string> wifi-ssid;
+    in-out property <string> wifi-password;
+    in property <bool> busy;
+    in property <bool> can-cancel;
+    in property <bool> confirm-replace;
+    in property <int> percent;
+    in property <string> status;
+    in property <bool> failed;
+    callback choose-owner-kit();
+    callback set-up(bool);
+    callback cancel();
+    property <bool> show-passwords: false;
+    property <bool> ready: !root.busy && root.password != ""
+        && (root.owner-kit-found || !root.owner-kit-needed)
+        && (root.wifi-ssid == "") == (root.wifi-password == "");
+    spacing: 10px;
+    alignment: start;
+
+    if root.owner-kit-needed && !root.owner-kit-found: Field {
+        label: "Owner kit";
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                text <=> root.owner-kit-path;
+                placeholder-text: "owner-kit.json";
+                enabled: !root.busy;
+                horizontal-stretch: 1;
+            }
+            AppButton {
+                label: "Browse…";
+                enabled: !root.busy;
+                clicked => { root.choose-owner-kit(); }
+            }
+        }
+    }
+    Field {
+        label: root.owner-kit-found || root.owner-kit-needed
+            ? "Owner password"
+            : "Choose an owner password (you need it to add boards and computers)";
+        LineEdit {
+            text <=> root.password;
+            input-type: root.show-passwords ? InputType.text : InputType.password;
+            enabled: !root.busy;
+        }
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        Field {
+            label: "Wi-Fi network (optional)";
+            LineEdit {
+                text <=> root.wifi-ssid;
+                enabled: !root.busy;
+            }
+        }
+        Field {
+            label: "Wi-Fi password";
+            LineEdit {
+                text <=> root.wifi-password;
+                input-type: root.show-passwords ? InputType.text : InputType.password;
+                enabled: !root.busy;
+            }
+        }
+    }
+    CheckBox { text: "Show passwords"; checked <=> root.show-passwords; }
+    Text {
+        text: (root.owner-kit-found ? "Networks you saved before are added too. " : "")
+            + "Without Wi-Fi, the board connects over Bluetooth.";
+        color: Theme.text-secondary;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+    if root.status != "": Text {
+        text: root.status;
+        color: root.failed ? Theme.danger : Theme.text-primary;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+    if root.busy && root.percent >= 0: Rectangle {
+        height: 6px;
+        border-radius: 3px;
+        background: Theme.panel-border;
+        Rectangle {
+            x: 0;
+            width: parent.width * root.percent / 100;
+            border-radius: 3px;
+            background: Theme.accent;
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        if !root.busy: AppButton {
+            label: root.confirm-replace ? "Set it up again" : "Set up a board";
+            primary: true;
+            enabled: root.ready;
+            clicked => { root.set-up(root.confirm-replace); }
+        }
+        if root.can-cancel || root.confirm-replace: AppButton {
+            label: "Cancel";
+            clicked => { root.cancel(); }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: root.endpoint-is-local
         ? "Keyferry"
@@ -644,7 +754,7 @@ export component MainWindow inherits Window {
     in-out property <string> current-owner-password: "";
     in-out property <string> new-owner-password: "";
     in-out property <string> confirm-owner-password: "";
-    in-out property <string> owner-password-status: "Changes only the encrypted owner-kit file. Existing installations stay valid.";
+    in-out property <string> owner-password-status: "Changes only the encrypted owner-kit file. Your boards and computers keep working.";
     in-out property <bool> owner-password-busy: false;
     in-out property <string> wifi-ssid: "";
     in-out property <string> wifi-password: "";
@@ -661,8 +771,21 @@ export component MainWindow inherits Window {
     in-out property <bool> local-recovery-busy: false;
     in-out property <bool> local-recovery-confirming: false;
     in-out property <string> local-recovery-confirm-device-id: "";
-    in-out property <string> second-device-password: "";
-    in-out property <string> second-device-status: "Preparation updates local owner materials only; no dongle is written.";
+    in-out property <string> setup-password: "";
+    in-out property <string> setup-wifi-ssid: "";
+    in-out property <string> setup-wifi-password: "";
+    in-out property <string> setup-status: "";
+    in-out property <int> setup-percent: -1;
+    in-out property <bool> setup-busy: false;
+    in-out property <bool> setup-can-cancel: false;
+    in-out property <bool> setup-failed: false;
+    in-out property <bool> setup-confirm-replace: false;
+    property <bool> owner-kit-found: root.owner-kit-exists(root.owner-kit-path);
+    // First run: this computer either sets up a board or joins an owner who already has one.
+    in-out property <bool> joining: false;
+    // Only an app built with board firmware can set up a board.
+    in property <bool> board-setup: false;
+    property <bool> authorizing: root.joining || !root.board-setup;
     in-out property <string> firmware-status: "Select a device to view its reported firmware.";
     in-out property <bool> output-mode-supported: false;
     in-out property <bool> output-mode-busy: false;
@@ -756,7 +879,9 @@ export component MainWindow inherits Window {
     callback check-provisioning();
     callback refresh-local-status();
     callback run-local-recovery(string);
-    callback prepare-second-device();
+    pure callback owner-kit-exists(string) -> bool;
+    callback set-up-board(bool);
+    callback cancel-board-setup();
     callback change-owner-password();
     callback choose-owner-kit();
     callback authorize-this-computer();
@@ -878,7 +1003,7 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         alignment: center;
                         Pill {
-                            label: !root.computer-authorized ? "This computer is not authorized"
+                            label: !root.computer-authorized ? "Not set up yet"
                                 : root.active-endpoint == "No daemon" ? "Controller service not running"
                                 : root.selected-device-id == "" ? "No device selected"
                                 : root.control-online ? "Online · " + root.active-link : "Offline";
@@ -948,15 +1073,35 @@ export component MainWindow inherits Window {
                             padding: root.compact ? 14px : 18px;
                             alignment: center;
                             VerticalLayout {
+                                preferred-width: 540px;
                                 max-width: 540px;
                                 horizontal-stretch: 1;
                                 alignment: center;
                                 spacing: 16px;
                                 PageHeader {
-                                    title: "Authorize this computer";
-                                    subtitle: "Use your owner kit to give this computer its own key, so it can control your Keyferry. Nothing needs to be copied or run elsewhere.";
+                                    title: root.authorizing ? "Authorize this computer" : "Set up your Keyferry";
+                                    subtitle: root.authorizing
+                                        ? "Use the owner kit from the computer where you set up your board. This computer gets its own key."
+                                        : "Plug a new board into this computer when asked. Keyferry replaces whatever is on it.";
                                 }
-                                AuthorizeForm {
+                                if !root.authorizing: SetupForm {
+                                    owner-kit-path <=> root.owner-kit-path;
+                                    owner-kit-found: root.owner-kit-found;
+                                    owner-kit-needed: root.computer-authorized;
+                                    password <=> root.setup-password;
+                                    wifi-ssid <=> root.setup-wifi-ssid;
+                                    wifi-password <=> root.setup-wifi-password;
+                                    busy: root.setup-busy;
+                                    can-cancel: root.setup-can-cancel;
+                                    confirm-replace: root.setup-confirm-replace;
+                                    percent: root.setup-percent;
+                                    status: root.setup-status;
+                                    failed: root.setup-failed;
+                                    choose-owner-kit => { root.choose-owner-kit(); }
+                                    set-up(replace) => { root.set-up-board(replace); }
+                                    cancel => { root.cancel-board-setup(); }
+                                }
+                                if root.authorizing: AuthorizeForm {
                                     owner-kit-path <=> root.owner-kit-path;
                                     password <=> root.authorize-password;
                                     devices: root.authorize-devices;
@@ -967,6 +1112,14 @@ export component MainWindow inherits Window {
                                     choose-owner-kit => { root.choose-owner-kit(); }
                                     authorize => { root.authorize-this-computer(); }
                                     cancel => { root.cancel-authorize(); }
+                                }
+                                if root.board-setup: HorizontalLayout {
+                                    alignment: start;
+                                    AppButton {
+                                        label: root.joining ? "Set up a new board instead" : "I already have a Keyferry…";
+                                        enabled: !root.setup-busy && !root.authorize-busy;
+                                        clicked => { root.joining = !root.joining; }
+                                    }
                                 }
                             }
                         }
@@ -1046,7 +1199,7 @@ export component MainWindow inherits Window {
                                             clicked => { root.go-to(2); }
                                         }
                                     }
-                                    if root.control-online: HorizontalLayout {
+                                    if root.control-online && root.readiness-label != "Ready": HorizontalLayout {
                                         padding-left: 20px;
                                         Text {
                                             text: root.text-file-busy ? "Transfer in progress." : root.control-status;
@@ -1102,7 +1255,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     Text {
-                                        text: "Files are checked first, then streamed in bounded chunks.";
+                                        text: "Types the contents of a text file.";
                                         color: Theme.text-secondary;
                                         font-size: 11px;
                                         wrap: word-wrap;
@@ -1166,10 +1319,21 @@ export component MainWindow inherits Window {
                                 spacing: 6px;
                                 HorizontalLayout {
                                     spacing: 8px;
+                                    alignment: start;
+                                    AppButton {
+                                        label: "Choose USB files…";
+                                        enabled: root.usb-file-set-supported && root.usb-file-ready && !root.text-file-busy;
+                                        clicked => { root.choose-usb-files(); }
+                                    }
                                     AppButton {
                                         label: "Save as USB file";
                                         enabled: root.usb-file-supported && root.usb-file-ready && !root.text-file-busy && (!root.file-mode || root.text-file-path != "");
                                         clicked => { root.publish-usb-file(); }
+                                    }
+                                    if root.usb-file-set-supported: AppButton {
+                                        label: "Refresh drive";
+                                        enabled: root.usb-file-ready && !root.text-file-busy;
+                                        clicked => { root.refresh-usb-files(); }
                                     }
                                     AppButton {
                                         label: "Clear USB drive";
@@ -1177,19 +1341,9 @@ export component MainWindow inherits Window {
                                         clicked => { root.clear-usb-file(); }
                                     }
                                 }
-                                HorizontalLayout {
-                                    spacing: 8px;
+                                if root.usb-pending-files.length > 0: HorizontalLayout {
+                                    alignment: start;
                                     AppButton {
-                                        label: "Choose USB files…";
-                                        enabled: root.usb-file-set-supported && root.usb-file-ready && !root.text-file-busy;
-                                        clicked => { root.choose-usb-files(); }
-                                    }
-                                    if root.usb-file-set-supported: AppButton {
-                                        label: "Refresh drive";
-                                        enabled: root.usb-file-ready && !root.text-file-busy;
-                                        clicked => { root.refresh-usb-files(); }
-                                    }
-                                    if root.usb-pending-files.length > 0: AppButton {
                                         label: "Publish " + root.usb-pending-files.length + " files";
                                         primary: true;
                                         enabled: root.usb-file-set-supported && root.usb-file-ready && !root.text-file-busy;
@@ -1259,16 +1413,10 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                if root.usb-file-supported: Text {
-                                    text: "Save as USB file publishes only MESSAGE.TXT and replaces the whole drive.";
-                                    color: Theme.text-secondary;
-                                    font-size: 11px;
-                                    wrap: word-wrap;
-                                }
                                 Text {
                                     text: root.can-release-input ? "Stop input before saving a USB file."
                                         : root.usb-file-status != "" ? root.usb-file-status
-                                        : "KEYFERRY USB drive · " + root.usb-file-limit-kib + " KiB shared maximum · Cleared when unplugged.";
+                                        : "Shows up as a read-only drive named KEYFERRY, up to " + root.usb-file-limit-kib + " KiB. Saving replaces everything on it.";
                                     color: Theme.text-secondary;
                                     font-size: 11px;
                                     wrap: word-wrap;
@@ -1890,7 +2038,7 @@ export component MainWindow inherits Window {
                                 subtitle: root.selected-device-id;
                             }
                             Text { text: "Automatic control route: " + root.nearby-status; color: Theme.text-primary; font-size: 11px; wrap: word-wrap; }
-                            Text { text: "Applying a Wi-Fi policy requires this exact Keyferry connected here by USB."; color: Theme.text-secondary; font-size: 11px; wrap: word-wrap; }
+                            Text { text: "To save changes, plug this board into this computer by USB."; color: Theme.text-secondary; font-size: 11px; wrap: word-wrap; }
                             HorizontalLayout {
                                 spacing: 10px;
                                 LineEdit {
@@ -1922,7 +2070,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     if !root.wifi-policy-loaded: Text {
-                                        text: "Load the complete owner policy before editing so access revocations are preserved.";
+                                        text: "Load your saved Wi-Fi list to change it.";
                                         color: Theme.warn;
                                         font-size: 12px;
                                         wrap: word-wrap;
@@ -1980,14 +2128,13 @@ export component MainWindow inherits Window {
                                     }
                                     Field {
                                         label: "Network name (SSID)";
-                                        LineEdit { text <=> root.wifi-ssid; placeholder-text: "1–32 UTF-8 bytes"; }
+                                        LineEdit { text <=> root.wifi-ssid; }
                                     }
                                     Field {
                                         label: root.selected-wifi-profile >= 0
                                             ? "New password (blank keeps current)" : "Password";
                                         LineEdit {
                                             text <=> root.wifi-password;
-                                            placeholder-text: "8–63 UTF-8 bytes";
                                             input-type: InputType.password;
                                         }
                                     }
@@ -2003,7 +2150,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     Text {
-                                        text: "Top networks are preferred. Reordering assigns deterministic priorities when saved.";
+                                        text: "The board tries the top network first.";
                                         color: Theme.text-secondary;
                                         font-size: 11px;
                                         wrap: word-wrap;
@@ -2233,7 +2380,7 @@ export component MainWindow inherits Window {
                                     alignment: start;
                                     PageHeader {
                                         title: "Setup & security";
-                                        subtitle: "A target or tailnet peer cannot authorize itself. Recovery material stays local.";
+                                        subtitle: "Your keys stay on this computer.";
                                     }
                                     Divider { }
                                     SectionLabel { text: "THIS COMPUTER"; }
@@ -2259,73 +2406,35 @@ export component MainWindow inherits Window {
                                         cancel => { root.cancel-authorize(); }
                                     }
                                     Divider { }
-                                    SectionLabel { text: "INITIAL SETUP"; }
-                                    Text {
-                                        text: "Administrative USB access is local to this computer and never uses a selected tailnet gateway.";
-                                        color: Theme.text-secondary;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
-                                    Field {
-                                        label: "Private pairing bundle";
-                                        LineEdit {
-                                            text <=> root.pairing-bundle;
-                                            placeholder-text: "firmware/, keyferryd/, recovery/";
+                                    if root.board-setup: VerticalLayout {
+                                        spacing: 10px;
+                                        SectionLabel { text: "SET UP A BOARD"; }
+                                        Text {
+                                            text: "Plug the board into this computer when asked. Everything on the board is replaced.";
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
                                         }
-                                    }
-                                    HorizontalLayout {
-                                        alignment: start;
-                                        AppButton {
-                                            label: root.provisioning-busy ? "Checking…" : "Check USB access";
-                                            enabled: root.pairing-bundle != "" && !root.provisioning-busy;
-                                            clicked => { root.check-provisioning(); }
+                                        SetupForm {
+                                            owner-kit-path <=> root.owner-kit-path;
+                                            owner-kit-found: root.owner-kit-found;
+                                            owner-kit-needed: root.computer-authorized;
+                                            password <=> root.setup-password;
+                                            wifi-ssid <=> root.setup-wifi-ssid;
+                                            wifi-password <=> root.setup-wifi-password;
+                                            busy: root.setup-busy;
+                                            can-cancel: root.setup-can-cancel;
+                                            confirm-replace: root.setup-confirm-replace;
+                                            percent: root.setup-percent;
+                                            status: root.setup-status;
+                                            failed: root.setup-failed;
+                                            choose-owner-kit => { root.choose-owner-kit(); }
+                                            set-up(replace) => { root.set-up-board(replace); }
+                                            cancel => { root.cancel-board-setup(); }
                                         }
+                                        Divider { }
                                     }
-                                    Text {
-                                        text: root.provisioning-status;
-                                        color: Theme.text-primary;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
-                                    Text {
-                                        text: "Wi-Fi changes remain disabled until this bundle, the local controller, and a device are selected.";
-                                        color: Theme.text-secondary;
-                                        font-size: 11px;
-                                        wrap: word-wrap;
-                                    }
-                                    Divider { }
-                                    SectionLabel { text: "PREPARE SECOND KEYFERRY"; }
-                                    Text {
-                                        text: "Prepare the private pairing bundle and owner kit for another Keyferry. This works offline and does not write a dongle; installation later requires the exact hardware.";
-                                        color: Theme.text-secondary;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
-                                    Field {
-                                        label: "Owner-kit password for new Keyferry";
-                                        LineEdit { text <=> root.second-device-password; input-type: InputType.password; }
-                                    }
-                                    HorizontalLayout {
-                                        alignment: start;
-                                        AppButton {
-                                            label: root.provisioning-busy ? "Preparing…" : "Prepare second Keyferry";
-                                            enabled: root.endpoint-is-local
-                                                && root.owner-kit-path != ""
-                                                && root.pairing-bundle != ""
-                                                && root.second-device-password != ""
-                                                && !root.provisioning-busy;
-                                            clicked => { root.prepare-second-device(); }
-                                        }
-                                    }
-                                    Text { text: root.second-device-status; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
-                                    Divider { }
                                     SectionLabel { text: "OWNER-KIT PASSWORD"; }
-                                    Text {
-                                        text: "This re-encrypts the local owner kit. It does not contact the dongle or invalidate installed computers.";
-                                        color: Theme.text-secondary;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
                                     Field {
                                         label: "Owner-kit file";
                                         LineEdit { text <=> root.owner-kit-path; placeholder-text: "owner-kit.json"; }
@@ -2376,6 +2485,35 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: root.owner-password-status;
                                         color: Theme.text-secondary;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    Divider { }
+                                    SectionLabel { text: "PAIRING BUNDLE"; }
+                                    Text {
+                                        text: "Only for boards whose firmware was built with its own credentials.";
+                                        color: Theme.text-secondary;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    Field {
+                                        label: "Private pairing bundle";
+                                        LineEdit {
+                                            text <=> root.pairing-bundle;
+                                            placeholder-text: "firmware/, keyferryd/, recovery/";
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        AppButton {
+                                            label: root.provisioning-busy ? "Checking…" : "Check USB access";
+                                            enabled: root.pairing-bundle != "" && !root.provisioning-busy;
+                                            clicked => { root.check-provisioning(); }
+                                        }
+                                    }
+                                    Text {
+                                        text: root.provisioning-status;
+                                        color: Theme.text-primary;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }

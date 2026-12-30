@@ -73,15 +73,13 @@ fn populate(app: &ui::MainWindow) {
     app.set_control_status("Ready to send.".into());
     app.set_text_input("Hello from Keyferry".into());
     app.set_text_send_enabled(true);
-    app.set_preview_status(
-        "Ready: 19 characters, 21 keystrokes in 1 bounded chunks; 0 replacements.".into(),
-    );
+    app.set_preview_status("19 characters ready to type.".into());
     app.set_hotkey("CapsLock + Space + J".into());
     app.set_hotkey_valid(true);
     app.set_hotkey_status(
         "Ready · presses CAPS_LOCK → SPACE → J in order, then releases in reverse.".into(),
     );
-    app.set_status("Command 019d…: EMITTED — terminal outcome.".into());
+    app.set_status("Keys sent.".into());
 
     app.set_sequence_example(EXAMPLE.into());
     app.set_sequence_input(COMPACT_EXAMPLE.into());
@@ -119,12 +117,12 @@ fn populate(app: &ui::MainWindow) {
         ui::WifiProfileItem {
             index: 0,
             title: "Office".into(),
-            subtitle: "Preference 1 · priority 255".into(),
+            subtitle: "Choice 1".into(),
         },
         ui::WifiProfileItem {
             index: 1,
             title: "Travel".into(),
-            subtitle: "Preference 2 · priority 254".into(),
+            subtitle: "Choice 2".into(),
         },
     ])));
     app.set_selected_wifi_profile(0);
@@ -260,9 +258,36 @@ fn every_page_renders_at_supported_sizes() {
     app.set_selected_device("Keyferry".into());
     app.set_selected_device_id("01234567-89ab-4cde-8fab-0123456789ab".into());
 
-    // First run on a computer without its own credential: the Send page asks to authorize it.
+    // First run on a computer without its own credential: set up a board, or join its owner.
     app.set_page(0);
     app.set_computer_authorized(false);
+    app.set_owner_kit_path("".into());
+    app.set_status("Ready.".into());
+    for size in SUPPORTED_SIZES {
+        render(&app, size, "first-run-without-firmware");
+    }
+    app.set_board_setup(true);
+    for size in SUPPORTED_SIZES {
+        render(&app, size, "set-up-board");
+    }
+    app.set_setup_busy(true);
+    app.set_setup_can_cancel(true);
+    app.set_setup_password("password-not-rendered".into());
+    app.set_setup_status("Plug the board into this computer now. If it is already plugged in, unplug it and plug it back in.".into());
+    render(&app, SUPPORTED_SIZES[1], "set-up-board-plug-in");
+    app.set_setup_can_cancel(false);
+    app.set_setup_percent(40);
+    app.set_setup_status("Installing Keyferry… 40%. Keep the board plugged in.".into());
+    render(&app, SUPPORTED_SIZES[1], "set-up-board-writing");
+    app.set_setup_busy(false);
+    app.set_setup_percent(-1);
+    app.set_setup_confirm_replace(true);
+    app.set_setup_status("This board already runs Keyferry. Setting it up again gives it a new identity, so computers that control it now lose access.".into());
+    render(&app, SUPPORTED_SIZES[1], "set-up-board-replace");
+    app.set_setup_confirm_replace(false);
+    app.set_setup_status("".into());
+    app.set_owner_kit_path("C:/private/owner-kit.json".into());
+    app.set_joining(true);
     for size in SUPPORTED_SIZES {
         render(&app, size, "authorize");
     }
@@ -286,7 +311,7 @@ fn every_page_renders_at_supported_sizes() {
     app.set_page(0);
     app.set_can_cancel(true);
     app.set_can_submit(false);
-    app.set_control_status("A large text file is streaming in bounded chunks…".into());
+    app.set_control_status("Typing the file…".into());
     app.set_file_mode(true);
     app.set_text_file_path("C:/private/notes.txt".into());
     app.set_text_file_busy(true);

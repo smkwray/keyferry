@@ -5,6 +5,7 @@ mod ui {
     slint::include_modules!();
 }
 
+mod board_setup;
 mod provisioning;
 mod secure_text;
 
@@ -168,6 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     install_provisioning_actions(&window, Arc::clone(&client));
     install_authorization(&window);
+    board_setup::install(&window, Arc::clone(&client));
     install_diagnostics_actions(&window, Arc::clone(&diagnostics_enabled));
     install_preview(&window);
     let bundle = provisioning::default_bundle_path();
@@ -977,52 +979,6 @@ fn install_provisioning_actions(window: &ui::MainWindow, client: SharedApiClient
     });
 
     let weak = window.as_weak();
-    let second_in_flight = Arc::clone(&provisioning_in_flight);
-    window.on_prepare_second_device(move || {
-        let Some(window) = weak.upgrade() else { return };
-        let owner_kit = PathBuf::from(window.get_owner_kit_path().to_string());
-        let network_bundle = PathBuf::from(window.get_pairing_bundle().to_string());
-        let password = Zeroizing::new(window.get_second_device_password().to_string());
-        if owner_kit.as_os_str().is_empty() || password.is_empty() {
-            window.set_second_device_status("Choose the encrypted owner kit and enter its password first.".into());
-            return;
-        }
-        if second_in_flight.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            window.set_second_device_status("Another local USB operation is already running.".into());
-            return;
-        }
-        window.set_second_device_password("".into());
-        window.set_provisioning_busy(true);
-        window.set_second_device_status("Preparing a distinct second-device identity and firmware input…".into());
-        let weak_result = weak.clone();
-        let second_in_flight = Arc::clone(&second_in_flight);
-        thread::spawn(move || {
-            let message = match provisioning::prepare_second_device(
-                &owner_kit,
-                password.as_str(),
-                &keyferry::api::default_installation_path(),
-                &network_bundle,
-            ) {
-                Ok(prepared) => format!(
-                    "Second Keyferry {} is prepared. No dongle was written. Installation: {}. Firmware input: {}. Input fingerprint {}.",
-                    prepared.device_id,
-                    prepared.expanded_installation.display(),
-                    prepared.bootstrap.display(),
-                    prepared.private_input_sha256,
-                ),
-                Err(error) => format!("Second-device preparation failed: {error}"),
-            };
-            second_in_flight.store(false, Ordering::Release);
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(window) = weak_result.upgrade() {
-                    window.set_second_device_status(message.into());
-                    window.set_provisioning_busy(false);
-                }
-            });
-        });
-    });
-
-    let weak = window.as_weak();
     let local_output_in_flight = Arc::clone(&provisioning_in_flight);
     window.on_set_local_output_mode(move |selection| {
         let action = match selection.as_str() {
@@ -1333,7 +1289,7 @@ fn refresh_wifi_profile_items(window: &ui::MainWindow, policy: &provisioning::Wi
         .map(|(index, profile)| ui::WifiProfileItem {
             index: index as i32,
             title: profile.ssid.clone().into(),
-            subtitle: format!("Preference {} · priority {}", index + 1, profile.priority).into(),
+            subtitle: format!("Choice {}", index + 1).into(),
         })
         .collect::<Vec<_>>();
     window.set_wifi_profile_items(ModelRc::new(VecModel::from(items)));
@@ -1344,6 +1300,14 @@ fn install_navigation(window: &ui::MainWindow) {
     window.on_navigate(move |page| {
         if let Some(window) = weak.upgrade() {
             window.set_page(page);
+            // The Wi-Fi page opens with the saved networks when this computer keeps them.
+            if page == 5
+                && !window.get_wifi_policy_loaded()
+                && !window.get_selected_device_id().is_empty()
+                && std::path::Path::new(window.get_wifi_policy_path().trim()).is_file()
+            {
+                window.invoke_load_wifi_policy();
+            }
         }
     });
 }
@@ -1597,6 +1561,14 @@ fn parse_text_options(
     ))
 }
 
+fn replaced(count: u64) -> String {
+    match count {
+        0 => String::new(),
+        1 => " 1 unsupported character becomes \"?\".".to_owned(),
+        count => format!(" {count} unsupported characters become \"?\"."),
+    }
+}
+
 fn update_text_preview(weak: &Weak<ui::MainWindow>) {
     let Some(window) = weak.upgrade() else { return };
     let (timing, send_after_seconds) = match text_options(&window) {
@@ -1621,11 +1593,9 @@ fn update_text_preview(weak: &Weak<ui::MainWindow>) {
             };
             window.set_preview_status(
                 format!(
-                    "Ready: {} characters, {} keystrokes in {} bounded chunks; {} replacements.{delay}",
+                    "{} characters ready to type.{}{delay}",
                     summary.source_scalars,
-                    summary.gestures,
-                    summary.children,
-                    summary.replacements,
+                    replaced(summary.replacements),
                 )
                 .into(),
             );
@@ -1687,12 +1657,9 @@ fn preflight_text_file_for_ui(
                     window.set_text_file_ready(true);
                     window.set_text_file_status(
                         format!(
-                            "Ready: {} lines, {} bytes, {} keystrokes in {} bounded chunks; {} replacements.",
+                            "{} lines ready to type.{}",
                             summary.lines,
-                            summary.source_bytes,
-                            summary.gestures,
-                            summary.children,
-                            summary.replacements,
+                            replaced(summary.replacements),
                         )
                         .into(),
                     );
@@ -2019,8 +1986,8 @@ fn install_api_actions(
         window.set_text_file_cancellable(true);
         window.set_text_file_ready(false);
         window.set_text_file_status("Validating again before any keystrokes are sent…".into());
-        set_control_pending(&window, "A large text file is streaming in bounded chunks…");
-        set_status(&weak, "Starting the daemon-owned text stream…");
+        set_control_pending(&window, "Typing the file…");
+        set_status(&weak, "Typing…");
         let expected_generation = client_for_file.snapshot().1;
         let client = Arc::clone(&client_for_file);
         let cancel = Arc::clone(&cancel_for_file);
@@ -2189,21 +2156,17 @@ fn install_api_actions(
         window.set_text_file_busy(true);
         window.set_text_file_cancellable(true);
         window.set_text_file_status(
-            format!(
-                "Starting pasted text: {} characters in {} bounded chunks…",
-                summary.source_scalars, summary.children,
-            )
-            .into(),
+            format!("Typing {} characters…", summary.source_scalars).into(),
         );
         set_control_pending(
             &window,
             if send_after_seconds > 0 {
-                "Streaming is ready; typing will wait before it starts…"
+                "Typing starts after the delay you set…"
             } else {
-                "Pasted text is streaming in bounded chunks…"
+                "Typing…"
             },
         );
-        set_status(&weak, "Starting the daemon-owned text stream…");
+        set_status(&weak, "Typing…");
         let weak_result = weak.clone();
         let client = Arc::clone(&client_for_text);
         let busy = Arc::clone(&busy_for_text);
@@ -3555,7 +3518,7 @@ fn update_device_view(window: &ui::MainWindow, device: &DeviceView) {
     window.set_device_fields(ModelRc::new(VecModel::from(fields)));
     let active = device
         .active_outcome
-        .map(|outcome| format!("Active: {}", outcome_label(outcome)))
+        .map(|outcome| keyferry::presentation::outcome_sentence(outcome).to_owned())
         .unwrap_or_else(|| "No active command".to_owned());
     window.set_active_command(active.into());
     window.set_firmware_status(firmware_status(device.firmware.as_ref()).into());
@@ -3674,7 +3637,7 @@ fn control_availability(device: Option<&DeviceView>) -> ControlAvailability {
             can_cancel: true,
             can_release_input: false,
             can_submit: false,
-            status: "A command is active; wait for its terminal outcome or cancel it.".to_owned(),
+            status: "Busy. Wait for it to finish, or press Stop.".to_owned(),
         };
     }
     ControlAvailability {
@@ -3954,10 +3917,6 @@ fn active_link_label(device: &DeviceView, previous: &str) -> String {
     }
 }
 
-fn outcome_label(outcome: CommandOutcome) -> &'static str {
-    keyferry::presentation::outcome_view(outcome).label
-}
-
 fn show_command_result(
     weak: &Weak<ui::MainWindow>,
     client: &SharedApiClient,
@@ -3967,16 +3926,7 @@ fn show_command_result(
 ) {
     let reconciliation = reconciliation_target(&result);
     let mut message = match &result {
-        Ok(response) if response.outcome.is_terminal() => format!(
-            "Command {}: {} — terminal outcome.",
-            response.command_id,
-            outcome_label(response.outcome)
-        ),
-        Ok(response) => format!(
-            "Command {}: {} — waiting for a read-only terminal outcome.",
-            response.command_id,
-            outcome_label(response.outcome)
-        ),
+        Ok(response) => keyferry::presentation::outcome_sentence(response.outcome).to_owned(),
         Err(error) => format!("Daemon request failed: {error}"),
     };
     if let Err(error) = &device_state {
@@ -4046,7 +3996,7 @@ fn start_outcome_reconciliation(
                 let weak = weak.clone();
                 let client = Arc::clone(&client);
                 let message = format!(
-                    "Command {command_id}: terminal outcome was not reconciled; query its existing ID. The command was not retried."
+                    "Keyferry never confirmed the last send, so check the other computer before you send again. (Command {command_id})"
                 );
                 let _ = slint::invoke_from_event_loop(move || {
                     if client.is_current(generation) {
@@ -4069,11 +4019,7 @@ fn show_reconciled_outcome(
     response: keyferry::api::CommandResponse,
     device_state: Result<DeviceView, ApiError>,
 ) {
-    let mut message = format!(
-        "Command {}: {} — terminal outcome confirmed by read-only lookup; not retried.",
-        response.command_id,
-        outcome_label(response.outcome)
-    );
+    let mut message = keyferry::presentation::outcome_sentence(response.outcome).to_owned();
     if let Err(error) = &device_state {
         message.push_str(&format!(" Current device state is unavailable: {error}"));
     }
@@ -4127,7 +4073,7 @@ mod tests {
             title: "previous-network".into(),
             subtitle: "".into(),
         }])));
-        window.set_second_device_status("New device prepared".into());
+        window.set_setup_status("New device prepared".into());
         window.set_usb_pending_files(ModelRc::new(VecModel::from(vec![ui::UsbFileItem {
             name: "OLD.TXT".into(),
             path: "private-path".into(),
@@ -4151,7 +4097,7 @@ mod tests {
         assert!(!window.get_wifi_policy_dirty());
         assert_eq!(window.get_selected_wifi_profile(), -1);
         assert_eq!(window.get_wifi_profile_items().row_count(), 0);
-        assert_eq!(window.get_second_device_status(), "New device prepared");
+        assert_eq!(window.get_setup_status(), "New device prepared");
         assert_eq!(window.get_usb_pending_files().row_count(), 0);
         assert_eq!(window.get_usb_pending_total(), 0);
         assert!(!window.get_usb_published_known());
@@ -4352,11 +4298,9 @@ mod tests {
         assert!(!include_str!("provisioning.rs").contains("replace_wifi"));
         assert!(ui.contains("callback refresh-local-status()"));
         assert!(ui.contains("callback run-local-recovery(string)"));
-        assert!(ui.contains("callback prepare-second-device()"));
+        assert!(ui.contains("callback set-up-board(bool)"));
         assert!(ui.contains("label: \"Check USB status\""));
         assert!(ui.contains("title: \"USB maintenance · \" + root.selected-device"));
-        assert!(ui.contains("\"Prepare second Keyferry\""));
-        assert!(include_str!("main.rs").contains("prepare_second_device("));
     }
 
     #[test]

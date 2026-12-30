@@ -64,6 +64,20 @@ pub const fn outcome_view(outcome: CommandOutcome) -> OutcomeView {
     }
 }
 
+/// What the status line says about a finished or pending command.
+#[must_use]
+pub const fn outcome_sentence(outcome: CommandOutcome) -> &'static str {
+    match outcome {
+        CommandOutcome::Queued | CommandOutcome::Accepted | CommandOutcome::Started => "Sending…",
+        CommandOutcome::Emitted => "Keys sent.",
+        CommandOutcome::Aborted => "Stopped before everything was sent.",
+        CommandOutcome::Rejected => "Not sent: Keyferry refused the request.",
+        CommandOutcome::Unknown => {
+            "The connection was lost, so some keys may have been sent. Check the other computer before you send again."
+        }
+    }
+}
+
 #[must_use]
 pub fn render_diagnostic_event(event: &EventRecord) -> String {
     let outcome = outcome_view(event.outcome);
@@ -109,6 +123,7 @@ mod tests {
         assert_eq!(unknown.label, "UNKNOWN");
         assert!(!unknown.show_success_tick);
         assert!(unknown.explanation.contains("do not assume delivery"));
+        assert!(outcome_sentence(CommandOutcome::Unknown).contains("may have been sent"));
     }
 
     #[test]
