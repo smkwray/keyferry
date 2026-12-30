@@ -1,3 +1,4 @@
+import os
 import json
 from pathlib import Path
 import shutil
@@ -59,7 +60,7 @@ class PackageBuildTest(unittest.TestCase):
         self.phy = self.sdk / "phy.c"
         self.phy.write_bytes(b"original source\n")
         git = ["git", "-C", self.sdk, "-c", "user.name=Build Test", "-c", "user.email=build@example.com",
-               "-c", "commit.gpgsign=false"]
+               "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={os.devnull}"]
         for args in (["init"], ["add", "phy.c"], ["commit", "-m", "Fixture source"]):
             subprocess.run([*git, *args], check=True, capture_output=True)
         revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()

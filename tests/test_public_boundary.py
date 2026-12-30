@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
 
@@ -28,6 +29,10 @@ PACKAGE = load("package_controller_release", ROOT / "scripts" / "package_control
 
 class PublicBoundaryTests(unittest.TestCase):
     def setUp(self):
+        # The developer's own Git hooks and settings must not run on the fixture repositories.
+        isolated = unittest.mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull})
+        isolated.start()
+        self.addCleanup(isolated.stop)
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
         self.project = self.root / "project"
