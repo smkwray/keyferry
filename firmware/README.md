@@ -22,7 +22,21 @@ python scripts/gen_board_profile.py \
   --input firmware/esp32s3/boards/lilygo_t_dongle_s3/board.json
 ```
 
-Build the firmware for a profile:
+Build the firmware that the desktop app installs, once for each of `lilygo_t_dongle_s3`,
+`m5stack_atoms3_lite` and `waveshare_geek_v1_1_reference`, then collect the three builds:
+
+```text
+powershell -File scripts/build_first_hil.ps1 -Generic \
+  -BuildDir build/generic-lilygo_t_dongle_s3 -BoardProfile lilygo_t_dongle_s3
+python scripts/package_board_firmware.py    # writes build/board-firmware
+```
+
+Set `KEYFERRY_BOARD_FIRMWARE` to the full path of `build/board-firmware` when you
+[build the app](../apps/keyferry/README.md#build-and-install). These images fit every board of their
+model and hold no credentials; [setting up a board](../apps/keyferry/README.md#set-up-a-board) writes
+its identity into separate partitions.
+
+You can also build an image for one particular board:
 
 ```text
 powershell -File scripts/build_first_hil.ps1 \
@@ -30,9 +44,9 @@ powershell -File scripts/build_first_hil.ps1 \
   -PrivateHeader PATH/keyferry_hil_private.h
 ```
 
-Each image is built for one board and carries that board's credentials, from the
-`keyferry_hil_private.h` that `keyferry-pairing prepare-stick` or `materialize-device-bootstrap`
-writes from your owner kit. Keep that header and the build directory private. `-Jobs N` lowers
+That image carries the board's credentials, from the `keyferry_hil_private.h` that
+`keyferry-pairing prepare-stick` or `materialize-device-bootstrap` writes from your owner kit. Keep
+that header and the build directory private. `-Jobs N` lowers
 build concurrency; builds use at most the CPU share set in `project.toml`.
 
 ## USB identities
@@ -69,6 +83,11 @@ Windows target; LILYGO file capacity and Mac or Linux drive mounting are not yet
 
 ## Flashing safely
 
-Before you flash a board, confirm you can put it into ROM download mode and keep a full backup of
-its flash. Keyferry does not use Secure Boot, flash encryption, anti-rollback or eFuse changes.
+Setting up a board from the desktop app erases what was on it and makes no backup. The app first
+checks that the board's USB download mode is not disabled, and it writes the bootloader last. After an
+interrupted write, the board should still be reachable: start setup again, and hold BOOT while plugging
+the board in if it doesn't answer. This has not been tried on a physical board yet.
+
+Before you flash a board any other way, confirm you can put it into ROM download mode and keep a
+full backup of its flash. Keyferry does not use Secure Boot, flash encryption, anti-rollback or eFuse changes.
 eFuse changes are permanent; never try them on a board you cannot replace.

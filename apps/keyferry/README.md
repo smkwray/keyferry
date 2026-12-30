@@ -10,6 +10,8 @@ You need Rust (the version in `rust-toolchain.toml`) and Python 3.11 or newer. F
 cargo build --release --locked    # keyferry, keyferryd, keyferry-pairing and keyctl in target/release
 ```
 
+To let the app set up new boards, first [build the board firmware](../../firmware/README.md#building) and set `KEYFERRY_BOARD_FIRMWARE` to its folder for the command above. The firmware then becomes part of the app. Without it, the app works as usual but doesn't offer to set up boards.
+
 Then install for the current user. Without `Apply`, each installer only prints what it would do.
 
 ```text
@@ -26,7 +28,17 @@ sh scripts/install_unix_controller.sh --controller Keyferry.app --mode Apply
 
 `keyctl` is installed next to the app: `%LOCALAPPDATA%\Programs\Keyferry\keyctl.exe` on Windows, `~/Applications/Keyferry.app/Contents/MacOS/keyctl` on macOS. macOS may ask you to [approve the first launch](https://support.apple.com/en-us/102445), and to allow Bluetooth.
 
-To let this computer control a board that is already set up, open Keyferry, choose **Authorize this computer**, pick your owner-kit file, enter the owner password and choose the board. Do this on each computer; never copy one computer's authorization to another.
+## Set up a board
+
+Open Keyferry, choose an owner password, enter your Wi-Fi network if you want to use it, and select **Set up a board**. Plug the board in when Keyferry asks. Keyferry recognizes the board, installs its firmware, gives it its own identity and authorizes this computer. Then move the board to the computer you want to control; it should connect by itself.
+
+This supports the Waveshare GEEK, LILYGO T-Dongle-S3 and AtomS3 Lite. It has been tested with simulated boards and an ESP32-S3 emulator, not yet with a physical board. Everything on the board is replaced. Unplug any other ESP32 boards first: Keyferry looks for the one you plug in after selecting **Set up a board**, but it can only go by what the system reports. It refuses one whose memory doesn't match a supported model, and asks before replacing a board that already runs Keyferry.
+
+If the board doesn't answer, Keyferry asks you to hold its BOOT button while plugging it in. A board that already runs Keyferry always needs this. If setup is interrupted, start it again with the same board and it continues.
+
+The first setup creates your owner kit: `%LOCALAPPDATA%\keyferry\owner\owner-kit.json` on Windows, `~/Library/Application Support/keyferry/owner/owner-kit.json` on macOS. You need that file and the owner password to add boards and computers, so back up both. Keyferry can't recover either one. To add another board later, use **Setup & security**.
+
+To let another computer control a board that is already set up, open Keyferry there, select **I already have a Keyferry…** if the button is shown, pick your owner-kit file, enter the owner password and choose the board. Do this on each computer; never copy one computer's authorization to another.
 
 Boards connect to your computer over the private network, or over a Bluetooth control link while they act as a USB keyboard. Don't pair that link in the system's Bluetooth settings. Your authorized computers can share a board with each other over Tailscale, on TCP ports 18043 and 18044 ([network settings](../keyctl/README.md#controller-network)).
 
@@ -48,7 +60,7 @@ To switch to Bluetooth keyboard output, choose **Bluetooth keyboard** under **Ke
 
 **Screen on** and **Screen off** apply without a restart and persist across unplugging. To protect the panel, **Screen on** lights the display for 60 seconds after boot, a status change, a BOOT press or choosing **Screen on** again, then lets it sleep. The image shifts by a couple of pixels while lit.
 
-In USB keyboard mode, a board that no controller holds advertises its Bluetooth control link; choose it under **Devices** (there is no manual controller selection). Pairing the board as a Bluetooth keyboard for the target is separate. **Setup & security** prepares additional boards.
+In USB keyboard mode, a board that no controller holds advertises its Bluetooth control link; choose it under **Devices** (there is no manual controller selection). Pairing the board as a Bluetooth keyboard for the target is separate.
 
 ## Secure text
 
