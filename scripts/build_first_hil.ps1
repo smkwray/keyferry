@@ -12,6 +12,8 @@ param(
 
     [switch]$ResourceOnly,
 
+    [switch]$Generic,
+
     [string]$ToolchainRoot = '',
 
     [switch]$MscSizeProbe,
@@ -73,9 +75,10 @@ try {
     $env:IDF_PY_BUILD_JOBS = $buildJobs
     $env:CMAKE_BUILD_PARALLEL_LEVEL = $buildJobs
     $privateHeaderArgument = @()
-    if ($ResourceOnly) {
+    if ($ResourceOnly -or $Generic) {
+        if ($ResourceOnly -and $Generic) { throw 'Choose ResourceOnly or Generic, not both.' }
         if (-not [string]::IsNullOrWhiteSpace($PrivateHeader)) {
-            throw 'ResourceOnly cannot use private credentials.'
+            throw 'ResourceOnly and Generic cannot use private credentials.'
         }
     } elseif ([string]::IsNullOrWhiteSpace($PrivateHeader)) {
         $privateConfig = Join-Path $projectRoot "$BuildDir/private-config"
@@ -99,12 +102,14 @@ try {
     $mscMemoryArg = if ($MscMemoryProbe) { 'ON' } else { 'OFF' }
     $fileHandoffArg = if ($FileHandoff) { 'ON' } else { 'OFF' }
     $resourceOnlyArg = if ($ResourceOnly) { 'ON' } else { 'OFF' }
+    $genericArg = if ($Generic) { 'ON' } else { 'OFF' }
     $pointerExtendedArg = if ($PointerExtended -or $PointerAbsoluteOnly -or $BoardProfile -eq 'm5stack_atoms3_lite') { 'ON' } else { 'OFF' }
     $pointerAbsoluteOnlyArg = if ($PointerAbsoluteOnly) { 'ON' } else { 'OFF' }
     $cacheArgument = if ($NoCcache) { '--no-ccache' } else { '--ccache' }
     idf.py $cacheArgument -C firmware/esp32s3/hil_endpoint -B $BuildDir `
         "-DKEYFERRY_BOARD=$BoardProfile" `
         "-DKEYFERRY_RESOURCE_ONLY=$resourceOnlyArg" `
+        "-DKEYFERRY_GENERIC=$genericArg" `
         "-DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON" `
         "-DKEYFERRY_BLE_HID_SPIKE=$BleHidSpike" `
         "-DKEYFERRY_MSC_SIZE_PROBE=$mscProbeArg" `

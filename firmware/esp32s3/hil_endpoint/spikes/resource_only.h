@@ -1,5 +1,5 @@
-// Off-device resource specimen only. Zero authority is rejected by provisioning.
-// Installer rejects the probe prerelease. Never flash this specimen.
+// Zero authority, which provisioning rejects. Resource specimens (never flashed: the installer
+// rejects their probe prerelease) and generic images (identity only in private partitions).
 #pragma once
 #include <array>
 #include <cstdint>

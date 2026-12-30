@@ -51,9 +51,9 @@ def check_usb_identity(app: str, image: bytes | None = None) -> None:
     }'''
     if serial is None or re.sub(r"\s+", "", serial[0]) != re.sub(r"\s+", "", expected):
         fail("USB serial must remain the 32 uppercase hex digits of the device ID")
-    if not re.search(r"BuildSerialDescriptor\(kX4StorageProvisioning\s*\?\s*"
+    if not re.search(r"BuildSerialDescriptor\(kStorageProvisioning\s*\?\s*"
                      r"provisioning_device_id\s*:\s*keyferry::hil_private::kDeviceId\);", app):
-        fail("USB serial must select the provisioned X4 ID or the compiled board ID")
+        fail("USB serial must select the provisioned ID or the compiled board ID")
     require(app, (
         "static std::array<char, 33> kSerialDescriptor{};",
         "constexpr std::uint16_t kInputDeviceRevision = 0x0101;",

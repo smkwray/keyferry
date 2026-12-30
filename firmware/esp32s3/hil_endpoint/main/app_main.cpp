@@ -102,11 +102,12 @@ static_assert(!keyferry::hil_private::kEnabled, "X4 Classic cannot embed private
 constexpr bool kX4Classic = false;
 constexpr const char* kStorePartition = "nvs";
 #endif
-#if defined(KEYFERRY_X4_STORAGE_PROVISIONING)
-constexpr bool kX4StorageProvisioning = true;
-static_assert(kX4Classic, "Private partition provisioning is X4 Classic only");
+// The device identity and recovery secret come only from the private partitions.
+#if defined(KEYFERRY_X4_STORAGE_PROVISIONING) || defined(KEYFERRY_GENERIC)
+constexpr bool kStorageProvisioning = true;
+static_assert(!keyferry::hil_private::kEnabled, "A generic image cannot embed private authority");
 #else
-constexpr bool kX4StorageProvisioning = false;
+constexpr bool kStorageProvisioning = false;
 #endif
 
 bool SupportsOutputMode(const keyferry::protocol::OutputMode mode) {
@@ -2188,7 +2189,7 @@ keyferry::runtime_config::BootStatus ResolveBootConfig(
   }
   return keyferry::runtime_config::ResolveOperationalBoot(
       context->storage, context->anchor_storage,
-      kX4StorageProvisioning ? std::nullopt :
+      kStorageProvisioning ? std::nullopt :
           std::optional{keyferry::hil_private::kDeviceId},
       BuildPrivateBootstrapConfig(),
       context->roaming_crypto, &context->boot, output, selection);
@@ -3046,7 +3047,7 @@ extern "C" void app_main() {
   const bool roaming_authority =
       keyferry::config::ValidateRecoveryAnchor(
           config_context.boot.roaming.anchor) &&
-      (kX4StorageProvisioning ||
+      (kStorageProvisioning ||
        config_context.boot.roaming.anchor.device_id == keyferry::hil_private::kDeviceId);
   const bool stored_authority =
       selection.state == keyferry::config::ConfigState::kReady &&
@@ -3087,8 +3088,8 @@ extern "C" void app_main() {
     provisioning_policy.state =
         keyferry::provisioning::PolicyState::kStorageError;
   }
-  BuildSerialDescriptor(kX4StorageProvisioning ? provisioning_device_id
-                                              : keyferry::hil_private::kDeviceId);
+  BuildSerialDescriptor(kStorageProvisioning ? provisioning_device_id
+                                             : keyferry::hil_private::kDeviceId);
   static keyferry::provisioning::IdfProvisioningEffects provisioning_effects(
       config_context.storage, config_context.boot.legacy_workspace,
       config_context.anchor_storage, config_context.roaming_crypto,

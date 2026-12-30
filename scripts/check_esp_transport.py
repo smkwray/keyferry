@@ -581,6 +581,10 @@ def build_checks(build: Path) -> None:
         private_header = Path(explicit[1])
     if not private_header.is_file():
         fail("private HIL configuration input is absent")
+    if "KEYFERRY_GENERIC:BOOL=ON" in cache:
+        public_header = PROJECT / "spikes" / "resource_only.h"
+        if explicit or private_header.read_bytes() != public_header.read_bytes():
+            fail("generic build does not use the zero-authority header")
     description = json.loads((build / "project_description.json").read_text(encoding="utf-8"))
     components = set(description["build_components"])
     required = {
