@@ -793,14 +793,17 @@ fn run_command(client: &Client, args: Vec<String>) -> Result<(), ClientError> {
             }
         }
         Some("ble-pairing") => {
-            let usage = || ClientError("usage: keyctl ble-pairing DEVICE [--code 123456]".to_owned());
+            let usage =
+                || ClientError("usage: keyctl ble-pairing DEVICE [--code 123456]".to_owned());
             let device = args.get(1).ok_or_else(usage)?;
             let path = format!("/v1/devices/{device}/ble-pairing");
             let response = match &args[2..] {
                 [] => client.request("GET", &path, None)?,
                 [flag, code] if flag == "--code" => {
                     if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-                        return Err(ClientError("the code must be exactly six digits".to_owned()));
+                        return Err(ClientError(
+                            "the code must be exactly six digits".to_owned(),
+                        ));
                     }
                     let body = serde_json::json!({ "code": code }).to_string();
                     client.request("POST", &path, Some(&body))?

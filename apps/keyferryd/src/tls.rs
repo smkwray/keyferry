@@ -1,8 +1,8 @@
 use super::{
     BoxFuture, Cancellation, DeviceTransport, DisplayOrientation, OutputMode, OutputTransport,
-    PlannedCommand, ProgressHandler, ScreenPower, TransportDiagnostic,
+    PlannedCommand, ProgressHandler, ScreenPower, TransportBlePairingStatus, TransportDiagnostic,
     TransportDisplayOrientationStatus, TransportError, TransportOutcome, TransportOutputModeStatus,
-    TransportBlePairingStatus, TransportProgress, TransportScreenPowerStatus,
+    TransportProgress, TransportScreenPowerStatus,
 };
 use hmac::{Hmac, Mac};
 use keyferry_core::ArmPolicy;

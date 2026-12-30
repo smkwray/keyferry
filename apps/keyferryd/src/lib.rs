@@ -8632,16 +8632,24 @@ mod tests {
         assert!(status.restart_pending);
     }
 
-
     #[test]
     fn ble_pairing_status_payload_is_strict() {
         let status = |payload: &[u8]| TransportBlePairingStatus::from_payload(payload);
         let entering = status(&[0x02, 0x03, 0, 0, 0, 0]).expect("entering");
         assert_eq!(entering.state, BlePairingState::EnteringCode);
-        assert_eq!(status(&[0x02, 0x01, 0, 0, 0, 0]).unwrap().state, BlePairingState::NotPaired);
-        assert_eq!(status(&[0x02, 0x02, 0, 0, 0, 0]).unwrap().state, BlePairingState::Paired);
+        assert_eq!(
+            status(&[0x02, 0x01, 0, 0, 0, 0]).unwrap().state,
+            BlePairingState::NotPaired
+        );
+        assert_eq!(
+            status(&[0x02, 0x02, 0, 0, 0, 0]).unwrap().state,
+            BlePairingState::Paired
+        );
         let usb = status(&[0x01, 0x00, 0, 0, 0, 0]).expect("usb");
-        assert_eq!((usb.output_mode, usb.state), (OutputMode::UsbHid, BlePairingState::NotBluetooth));
+        assert_eq!(
+            (usb.output_mode, usb.state),
+            (OutputMode::UsbHid, BlePairingState::NotBluetooth)
+        );
         // Length, state, mode/state agreement and the reserved zero field are protocol faults.
         for bad in [
             &[0x02, 0x01, 0, 0, 0][..],
@@ -8655,13 +8663,20 @@ mod tests {
         ] {
             assert!(status(bad).is_err(), "{bad:?}");
         }
-        let code = |code: &str| SetBlePasskeyRequest { code: code.to_owned() }.passkey();
+        let code = |code: &str| {
+            SetBlePasskeyRequest {
+                code: code.to_owned(),
+            }
+            .passkey()
+        };
         assert_eq!(code("012345"), Some(12_345));
         assert_eq!(code("999999"), Some(999_999));
         for bad in ["12345", "1234567", "12a456", "+12345", " 12345", ""] {
             assert_eq!(code(bad), None, "{bad}");
         }
-        assert!(serde_json::from_str::<SetBlePasskeyRequest>(r#"{"code":"012345","x":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<SetBlePasskeyRequest>(r#"{"code":"012345","x":1}"#).is_err()
+        );
         assert_eq!(
             serde_json::to_value(BlePairingStatus {
                 schema: BLE_PAIRING_SCHEMA_V1,
