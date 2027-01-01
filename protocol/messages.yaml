@@ -697,6 +697,9 @@ board_ids:
   - name: X4_CLASSIC
     id: 5
     model_name: "X4 Classic"
+  - name: ZECTRIX_NOTE4
+    id: 6
+    model_name: "ZecTrix NOTE4"
 
 capabilities:
   - name: KEYBOARD

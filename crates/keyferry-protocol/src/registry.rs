@@ -522,6 +522,7 @@ pub mod board_id {
     pub const BOARD_M5STACK_ATOMS3_LITE: u32 = 3;
     pub const BOARD_WAVESHARE_AMOLED_1_8: u32 = 4;
     pub const BOARD_X4_CLASSIC: u32 = 5;
+    pub const BOARD_ZECTRIX_NOTE4: u32 = 6;
 
     /// Model name reported for a registered board compatibility ID.
     #[must_use]
@@ -532,6 +533,7 @@ pub mod board_id {
             BOARD_M5STACK_ATOMS3_LITE => Some("AtomS3 Lite"),
             BOARD_WAVESHARE_AMOLED_1_8 => Some("Waveshare AMOLED"),
             BOARD_X4_CLASSIC => Some("X4 Classic"),
+            BOARD_ZECTRIX_NOTE4 => Some("ZecTrix NOTE4"),
             _ => None,
         }
     }

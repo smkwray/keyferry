@@ -293,7 +293,7 @@ void TestConfigurationValidation() {
   assert(!keyferry::endpoint::ValidateFirmwareIdentity(identity));
   identity.release[5] = 0;
   for (const auto board : {BoardId::kLilygoTDongleS3, BoardId::kM5stackAtoms3Lite,
-                           BoardId::kWaveshareAmoled18, BoardId::kX4Classic}) {
+                           BoardId::kWaveshareAmoled18, BoardId::kX4Classic, BoardId::kZectrixNote4}) {
     identity.board_compatibility_id = static_cast<std::uint32_t>(board);
     assert(keyferry::endpoint::ValidateFirmwareIdentity(identity));
   }

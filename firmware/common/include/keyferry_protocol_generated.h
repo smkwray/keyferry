@@ -486,6 +486,7 @@ enum class BoardId : std::uint32_t {
   kM5stackAtoms3Lite = 3,
   kWaveshareAmoled18 = 4,
   kX4Classic = 5,
+  kZectrixNote4 = 6,
 };
 
 constexpr const char* BoardModelName(std::uint32_t value) {
@@ -495,6 +496,7 @@ constexpr const char* BoardModelName(std::uint32_t value) {
     case BoardId::kM5stackAtoms3Lite: return "AtomS3 Lite";
     case BoardId::kWaveshareAmoled18: return "Waveshare AMOLED";
     case BoardId::kX4Classic: return "X4 Classic";
+    case BoardId::kZectrixNote4: return "ZecTrix NOTE4";
     default: return nullptr;
   }
 }

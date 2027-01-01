@@ -160,6 +160,7 @@ mod tests {
             (BOARD_M5STACK_ATOMS3_LITE, "AtomS3 Lite"),
             (BOARD_WAVESHARE_AMOLED_1_8, "Waveshare AMOLED"),
             (BOARD_X4_CLASSIC, "X4 Classic"),
+            (BOARD_ZECTRIX_NOTE4, "ZecTrix NOTE4"),
         ];
         for (board, name) in names {
             assert_eq!(board_model_name(board), Some(name));
@@ -180,6 +181,7 @@ mod tests {
             BOARD_M5STACK_ATOMS3_LITE,
             BOARD_WAVESHARE_AMOLED_1_8,
             BOARD_X4_CLASSIC,
+            BOARD_ZECTRIX_NOTE4,
         ] {
             let mut candidate = payload();
             candidate[40..44].copy_from_slice(&board.to_le_bytes());

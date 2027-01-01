@@ -120,6 +120,7 @@ The board compatibility IDs are registered in [messages.yaml](messages.yaml).
 | 3 | `m5stack_atoms3_lite` | AtomS3 Lite |
 | 4 | `waveshare_amoled_1_8` | Waveshare AMOLED |
 | 5 | `x4_classic` | X4 Classic |
+| 6 | `zectrix_note4` | ZecTrix NOTE4 |
 <!-- END GENERATED BOARD IDS -->
 
 A controller rejects a firmware identity with an unregistered board ID. A host that predates
