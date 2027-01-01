@@ -17,6 +17,7 @@ IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9_]*$")
 CONTROLLERS = {"st7735", "st7789"}
 PRESENTATIONS = {"compact", "normal"}
 HANDHELD_SHELLS = {"waveshare_amoled_1_8"}
+DASHBOARDS = {"zectrix_note4": "KEYFERRY_BOARD_NOTE4"}
 
 
 def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -70,6 +71,7 @@ def load_profile(path: Path) -> dict[str, Any]:
             "pins",
         } | ({"indicators"} if "indicators" in profile else set())
           | ({"handheld"} if "handheld" in profile else set())
+          | ({"dashboard"} if "dashboard" in profile else set())
           | ({"eink"} if "eink" in profile else set()),
         "profile",
     )
@@ -90,7 +92,7 @@ def load_profile(path: Path) -> dict[str, Any]:
     integer(flash["size_mb"], 2, 32, "flash.size_mb")
 
     if profile["display"] == {"present": False}:
-        if not {"indicators", "handheld", "eink"} & profile.keys():
+        if not {"indicators", "handheld", "dashboard", "eink"} & profile.keys():
             raise ValueError("a displayless profile requires indicators or a board shell")
         # No LCD hardware is initialized. Keep the C++ layout compatible.
         profile["display"] = dict(present=False, controller="st7735",
@@ -181,6 +183,16 @@ def load_profile(path: Path) -> dict[str, Any]:
         if (display["present"] or "indicators" in profile or not capabilities["touch"]
                 or not capabilities["button"]):
             raise ValueError("a handheld profile needs touch and button and no keyferry display")
+    if "dashboard" in profile:
+        # The dashboard (firmware/esp32s3/note4) drives the panel, buttons and storage of its
+        # settings; keyferry's own status renderer and USB storage stay off on these boards.
+        dashboard = exact_fields(profile["dashboard"], {"device"}, "dashboard")
+        if dashboard["device"] not in DASHBOARDS:
+            raise ValueError(f"dashboard.device must be one of {sorted(DASHBOARDS)!r}")
+        if (display["present"] or {"indicators", "handheld", "eink"} & profile.keys()
+                or not capabilities["button"] or capabilities["touch"]
+                or capabilities["removable_storage"]):
+            raise ValueError("a dashboard profile needs buttons and no other display, touch or storage")
     if "eink" in profile:
         gpio_fields = {
             "rail_gpio", "next_gpio", "previous_gpio", "side_next_gpio",
@@ -235,6 +247,8 @@ def render(profile: dict[str, Any], source: Path) -> str:
             extra += f"inline constexpr std::int32_t {name} = {value};\n"
     if "handheld" in profile:
         extra += "\n#define KEYFERRY_BOARD_HANDHELD 1\n"
+    if "dashboard" in profile:
+        extra += f"\n#define {DASHBOARDS[profile['dashboard']['device']]} 1\n"
     if "eink" in profile:
         extra += "\n#define KEYFERRY_BOARD_EINK 1\nnamespace eink {\n"
         for name, value in sorted(profile["eink"].items()):

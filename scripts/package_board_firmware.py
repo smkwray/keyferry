@@ -18,7 +18,11 @@ BOARDS = {
     "lilygo_t_dongle_s3": ("LILYGO T-Dongle-S3", 0),
     "m5stack_atoms3_lite": ("M5Stack AtomS3 Lite", 0),
     "waveshare_geek_v1_1_reference": ("Waveshare ESP32-S3-GEEK", 2),
+    "zectrix_note4": ("ZecTrix NOTE4", 8),
 }
+# Many other ESP32-S3 boards have the NOTE4's memory, so a package holds it only when asked for
+# by name. Setup would otherwise write its firmware to any of them.
+BY_NAME = {"zectrix_note4"}
 FILES = {
     "bootloader": "bootloader/bootloader.bin",
     "partition_table": "partition_table/partition-table.bin",
@@ -76,9 +80,12 @@ def main() -> int:
     parser.add_argument("--builds", type=Path, default=ROOT / "build",
                         help="folder holding generic-<board> builds (default: build)")
     parser.add_argument("--output", type=Path, default=ROOT / "build" / "board-firmware")
+    parser.add_argument("--board", action="append", choices=sorted(BOARDS),
+                        help=f"package only this board; repeatable (default: all but {', '.join(BY_NAME)})")
     args = parser.parse_args()
+    boards = args.board or sorted(BOARDS.keys() - BY_NAME)
     try:
-        manifest = package({board: args.builds / f"generic-{board}" for board in BOARDS}, args.output)
+        manifest = package({board: args.builds / f"generic-{board}" for board in boards}, args.output)
     except (OSError, ValueError, KeyError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

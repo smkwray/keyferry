@@ -482,6 +482,16 @@ def source_checks() -> None:
     for forbidden in ("tud_cdc", "tinyusb_cdcacm", "TUD_CDC_DESCRIPTOR"):
         if forbidden in usb_sources:
             fail(f"bridge source uses a USB serial port: {forbidden}")
+    # The NOTE4 dashboard must leave USB to the serial port that reflashes the board, and the
+    # bridge's identity in NVS alone.
+    dashboard = sorted((ROOT / "firmware/esp32s3/note4/kf_note4/src").glob("*.cpp"))
+    if not dashboard:
+        fail("the NOTE4 dashboard has no source")
+    for source_file in dashboard:
+        text = source_file.read_text(encoding="utf-8")
+        for forbidden in ("tinyusb", "tud_", "nvs_flash_erase", "nvs_flash_deinit"):
+            if forbidden in text:
+                fail(f"{source_file.name} must not use {forbidden}")
     if 'xTaskCreate(TransportTask, "kf-transport", 12288,' in main_source:
         fail("roaming peer admission regained its unsafe 12 KiB transport stack")
     if "vTaskDelay(pdMS_TO_TICKS(1))" in main_source:

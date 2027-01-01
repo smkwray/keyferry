@@ -220,6 +220,14 @@ def inspect_build(build, data, absolute_only):
             require(token in cache, "Unsupported storage build enabled")
         no_msc_usb_descriptors(image, data, absolute_only)
         require(flash.get("0x10000") == "keyferry_hil_endpoint.bin", "Factory app offset differs")
+    elif board == "zectrix_note4":
+        # The dashboard uses the board's PSRAM but brings no USB device of its own.
+        for token in ("KEYFERRY_FILE_HANDOFF:BOOL=OFF", "KEYFERRY_MSC_SIZE_PROBE:BOOL=OFF"):
+            require(token in cache, "Unsupported storage build enabled")
+        for token in ("# CONFIG_TINYUSB_MSC_ENABLED is not set", "# CONFIG_TINYUSB_CDC_ENABLED is not set"):
+            require(token in config, "NOTE4 USB storage or serial enabled")
+        no_msc_usb_descriptors(image, data, absolute_only)
+        require(flash.get("0x10000") == "keyferry_hil_endpoint.bin", "Factory app offset differs")
     else:
         require(False, "unsupported extended-pointer board: " + board)
 

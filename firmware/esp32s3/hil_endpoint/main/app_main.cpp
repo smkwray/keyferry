@@ -11,6 +11,9 @@
 #if defined(KEYFERRY_BOARD_HANDHELD)
 #include "keyferry/handheld.h"
 #endif
+#if defined(KEYFERRY_BOARD_NOTE4)
+#include "keyferry/note4.h"
+#endif
 #if defined(KEYFERRY_BOARD_EINK)
 #include "x4_board.h"
 #endif
@@ -2041,6 +2044,9 @@ class HilRuntime final : public keyferry::transport::Delegate,
   LocalManagementMetadata local_management_metadata_{};
   bool restart_requested_{false};
   bool handheld_leaving_{false};
+#if defined(KEYFERRY_BOARD_NOTE4)
+  bool ended_released_{true};  // every key was up when the last USB connection ended
+#endif
 #if defined(KEYFERRY_BOARD_EINK)
   keyferry::x4::ExitBarrier x4_exit_;
   keyferry::protocol::ResultCode x4_result_{};
@@ -2524,7 +2530,7 @@ keyferry::status::Snapshot CollectStatusSnapshot(const StatusTaskContext& status
   return snapshot;
 }
 
-#if defined(KEYFERRY_BOARD_HANDHELD)
+#if defined(KEYFERRY_BOARD_HANDHELD) || defined(KEYFERRY_BOARD_NOTE4)
 void HandheldStatusText(void* context, char* text, const std::size_t size) {
   const auto& status = *static_cast<const StatusTaskContext*>(context);
   const auto presentation = keyferry::status::BuildPresentation(
@@ -2956,6 +2962,15 @@ extern "C" void app_main() {
   // Home and the handheld-only functions never return; a Keyferry boot continues below.
   keyferry::handheld::RunShellUnlessKeyferry();
 #endif
+#if defined(KEYFERRY_BOARD_NOTE4)
+  // The dashboard never returns; a boot it launched into Keyferry continues below.
+  keyferry::note4::RunDashboardUnlessKeyferry();
+  // The battery would keep a bridge that failed to start running, with no way out. Every return
+  // below comes before any input is accepted, so restart; the dashboard takes over after a few.
+  struct RestartOnReturn {
+    ~RestartOnReturn() { esp_restart(); }
+  } restart_on_return;
+#endif
 #if defined(KEYFERRY_BOARD_RGB_STATUS)
   gpio_config_t ir{};
   ir.pin_bit_mask = 1ULL << keyferry::board::ir_gpio;
@@ -3281,17 +3296,25 @@ extern "C" void app_main() {
       ESP_LOGW(kTag, "optional status display task unavailable");
     }
   }
-#if defined(KEYFERRY_BOARD_HANDHELD)
+#if defined(KEYFERRY_BOARD_HANDHELD) || defined(KEYFERRY_BOARD_NOTE4)
   static StatusTaskContext handheld_status{
       &runtime, transport_allowed, transport ? &*transport : nullptr,
       selection.generation, static_cast<std::int32_t>(nvs_result),
       display_orientation, screen_power};
+#if defined(KEYFERRY_BOARD_NOTE4)
+  keyferry::note4::KeyferryHooks handheld_hooks;
+#else
   keyferry::handheld::KeyferryHooks handheld_hooks;
+#endif
   handheld_hooks.context = &handheld_status;
   handheld_hooks.status = HandheldStatusText;
   handheld_hooks.begin_leave = HandheldBeginLeave;
   handheld_hooks.neutral_confirmed = HandheldNeutralConfirmed;
+#if defined(KEYFERRY_BOARD_NOTE4)
+  keyferry::note4::StartKeyferryScreen(handheld_hooks);
+#else
   keyferry::handheld::StartKeyferryShell(handheld_hooks);
+#endif
 #endif
 #if defined(KEYFERRY_BOARD_EINK)
   using namespace keyferry::x4;

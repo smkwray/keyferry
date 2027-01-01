@@ -14,6 +14,9 @@
       }
     }
 #endif
+#if defined(KEYFERRY_BOARD_NOTE4)
+    if (!mounted && usb_mounted_) ended_released_ = FileNeutralIdleLocked();
+#endif
     usb_mounted_ = mounted;
 #if defined(KEYFERRY_FILE_HANDOFF)
     if (mounted) file_refresh_in_flight_ = false;
@@ -320,7 +323,7 @@
     Unlock();
   }
 
-#if defined(KEYFERRY_BOARD_HANDHELD) || defined(KEYFERRY_BOARD_EINK)
+#if defined(KEYFERRY_BOARD_HANDHELD) || defined(KEYFERRY_BOARD_NOTE4) || defined(KEYFERRY_BOARD_EINK)
   // End the session, close admission, cancel work and request fresh keyboard
   // and mouse neutral reports. The board supervisor owns the ensuing restart.
   bool BeginHandheldLeave() {
@@ -360,12 +363,18 @@
     return true;
   }
 
-#if defined(KEYFERRY_BOARD_HANDHELD)
+#if defined(KEYFERRY_BOARD_HANDHELD) || defined(KEYFERRY_BOARD_NOTE4)
   bool HandheldNeutralConfirmed() {
     if (!Lock()) {
       return false;
     }
-    const bool confirmed = handheld_leaving_ && NeutralConfirmedLocked();
+    bool confirmed = handheld_leaving_ && NeutralConfirmedLocked();
+#if defined(KEYFERRY_BOARD_NOTE4)
+    // The battery keeps this board running unplugged, when no report can confirm anything. A
+    // connection that ended with every key up, or never started, left nothing to release.
+    confirmed = confirmed || (handheld_leaving_ && ended_released_ && !usb_mounted_ &&
+                              output_mode_ == keyferry::protocol::OutputMode::kUsbHid);
+#endif
     Unlock();
     return confirmed;
   }

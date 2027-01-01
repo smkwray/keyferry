@@ -254,6 +254,13 @@ def run_cpp_check(compiler: str, *, only=None, inspect_executable=None) -> None:
                 ],
             ),
             (
+                "note4-test",
+                [ROOT / "firmware/esp32s3/note4/kf_note4/src"],
+                [ROOT / "firmware/esp32s3/note4/kf_note4" / name for name in (
+                    "src/deck.cpp", "src/dashboard.cpp", "src/screens.cpp", "src/settings.cpp",
+                    "test/note4_test.cpp")],
+            ),
+            (
                 "x4-policy-test",
                 [
                     ROOT / "firmware/common/include",
@@ -503,7 +510,11 @@ def run_cpp_check(compiler: str, *, only=None, inspect_executable=None) -> None:
              transport / "test/esp_transport_test.cpp"],
         ))
         msvc = Path(compiler).name.lower() in {"cl", "cl.exe"}
-        if only is None or "x4-release-test" in only:
+        # The NOTE4 leave test is the same harness with another board selected.
+        _, includes, sources = next(check for check in checks if check[0] == "x4-release-test")
+        checks.append(("note4-leave-test", includes,
+                       [*sources[:-1], ROOT / "firmware/esp32s3/hil_endpoint/test/note4_leave_test.cpp"]))
+        if only is None or {"x4-release-test", "note4-leave-test"} & set(only):
             x4_test = ROOT / "firmware/esp32s3/hil_endpoint/test"
             x4_shims = tmp / "idf-x4-provisioning"
             for header in ("class/hid/hid_device.h", "freertos/FreeRTOS.h", "freertos/queue.h"):
@@ -511,10 +522,11 @@ def run_cpp_check(compiler: str, *, only=None, inspect_executable=None) -> None:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('#include "x4_provisioning_test_stubs.h"\n', encoding="utf-8")
             _, prov_includes, prov_sources = next(check for check in checks if check[0] == "provisioning-test")
-            _, includes, sources = next(check for check in checks if check[0] == "x4-release-test")
             includes.extend([x4_shims, x4_test, *prov_includes[1:]])
-            sources.extend(source for source in prov_sources[:-1] if source not in sources)
-            sources.append(ROOT / "firmware/esp32s3/hil_endpoint/main/provisioning_adapter.cpp")
+            for name, _, sources in checks:
+                if name in ("x4-release-test", "note4-leave-test"):
+                    sources.extend(source for source in prov_sources[:-1] if source not in sources)
+                    sources.append(ROOT / "firmware/esp32s3/hil_endpoint/main/provisioning_adapter.cpp")
         if only is None:
             # USB Drive: production drive.cpp on the pinned ESP-IDF's own FatFs (C sources, built
             # without warnings as errors); only the platform headers are substituted.

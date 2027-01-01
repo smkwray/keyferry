@@ -131,6 +131,31 @@ class BoardProfileTests(unittest.TestCase):
                 candidate_path.write_text(json.dumps(candidate))
                 with self.assertRaises(ValueError): boards.load_profile(candidate_path)
 
+    def test_note4_profile_selects_the_dashboard_and_rejects_conflicts(self):
+        path = BOARDS / "zectrix_note4/board.json"
+        profile = boards.load_profile(path)
+        self.assertEqual((profile["compatibility_id"], profile["flash"]["size_mb"]), (6, 16))
+        self.assertFalse(profile["qualified"])
+        self.assertFalse(profile["display"]["present"])
+        header = boards.render(profile, path)
+        self.assertIn("#define KEYFERRY_BOARD_NOTE4 1", header)
+        for other in ("KEYFERRY_BOARD_HANDHELD", "KEYFERRY_BOARD_EINK", "KEYFERRY_BOARD_RGB_STATUS"):
+            self.assertNotIn(other, header)
+        source = json.loads(path.read_text())
+        for mutate in (lambda c: c["dashboard"].update(device="unknown"),
+                       lambda c: c["dashboard"].update(extra=1),
+                       lambda c: c["capabilities"].update(button=False),
+                       lambda c: c["capabilities"].update(removable_storage=True),
+                       lambda c: c.update(handheld={"shell": "waveshare_amoled_1_8"}),
+                       lambda c: c.pop("dashboard")):
+            candidate = copy.deepcopy(source)
+            mutate(candidate)
+            with self.subTest(candidate=candidate), tempfile.TemporaryDirectory() as directory:
+                candidate_path = Path(directory) / "board.json"
+                candidate_path.write_text(json.dumps(candidate))
+                with self.assertRaises(ValueError):
+                    boards.load_profile(candidate_path)
+
     def test_x4_classic_header_and_pin_map(self):
         path = BOARDS / "x4_classic/board.json"
         profile = boards.load_profile(path)

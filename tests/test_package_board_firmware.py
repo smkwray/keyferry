@@ -1,8 +1,12 @@
 import hashlib
+import io
 import json
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts import package_board_firmware as packager
 
@@ -40,6 +44,19 @@ class BoardFirmwarePackageTest(unittest.TestCase):
                                ("application", "application.bin")):
                 data = (self.output / entry["id"] / name).read_bytes()
                 self.assertEqual(entry[f"{part}_sha256"], hashlib.sha256(data).hexdigest())
+
+    def test_a_board_that_memory_cannot_identify_is_packaged_only_by_name(self):
+        for board in packager.BOARDS:
+            self.build(board)
+        for name, arguments in (("default", []), ("named", ["--board", "zectrix_note4"])):
+            output = self.root / name
+            with patch.object(sys, "argv", ["package", "--builds", str(self.root), "--output", str(output),
+                                            *arguments]), redirect_stdout(io.StringIO()):
+                self.assertEqual(packager.main(), 0)
+            manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+            packaged = {entry["id"] for entry in manifest["boards"]}
+            self.assertEqual(packaged, {"zectrix_note4"} if arguments
+                             else set(packager.BOARDS) - {"zectrix_note4"})
 
     def test_builds_that_hold_credentials_or_test_features_are_refused(self):
         board = "m5stack_atoms3_lite"

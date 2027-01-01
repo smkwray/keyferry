@@ -41,3 +41,12 @@ if(KEYFERRY_BOARD_HANDHELD_ERROR)
 else()
     set(KEYFERRY_BOARD_HANDHELD ON)
 endif()
+
+# A board whose manifest names the NOTE4 dashboard links firmware/esp32s3/note4.
+string(JSON KEYFERRY_BOARD_DASHBOARD ERROR_VARIABLE KEYFERRY_BOARD_DASHBOARD_ERROR
+       GET "${KEYFERRY_BOARD_MANIFEST_TEXT}" dashboard device)
+if(KEYFERRY_BOARD_DASHBOARD STREQUAL "zectrix_note4")
+    set(KEYFERRY_BOARD_NOTE4 ON)
+else()
+    set(KEYFERRY_BOARD_NOTE4 OFF)
+endif()

@@ -9,6 +9,7 @@ The boards are ESP32-S3 boards with native USB. Firmware builds with ESP-IDF v6.
 | `lilygo_t_dongle_s3` | ST7735, 160×80 | control and USB input on one unit; USB file capacity untested |
 | `m5stack_atoms3_lite` | none (RGB LED) | control, USB keyboard and pointer used with Windows targets; full profile not yet tested |
 | `waveshare_amoled_1_8` | CO5300 AMOLED, 368×448, touch | handheld shell (`esp32s3/handheld/`); its Keyferry function authenticated over the Bluetooth control link on one unit; full profile not yet tested |
+| `zectrix_note4` | SSD2683 e-ink, 400×300 | desk dashboard (`esp32s3/note4/`) with Keyferry as a second function; the dashboard runs on one unit, where Keyferry has started and ended but not yet connected |
 
 Results on one board do not carry over to another, and a successful build says nothing about how
 the firmware behaves on hardware.
@@ -30,6 +31,10 @@ powershell -File scripts/build_first_hil.ps1 -Generic \
   -BuildDir build/generic-lilygo_t_dongle_s3 -BoardProfile lilygo_t_dongle_s3
 python scripts/package_board_firmware.py    # writes build/board-firmware
 ```
+
+Setup tells boards apart by their flash and PSRAM sizes. Many other boards share the NOTE4's sizes, so
+its firmware goes into a package only when you name it: build `zectrix_note4` the same way and add
+`--board zectrix_note4`.
 
 Set `KEYFERRY_BOARD_FIRMWARE` to the full path of `build/board-firmware` when you
 [build the app](../apps/keyferry/README.md#build-and-install). These images fit every board of their

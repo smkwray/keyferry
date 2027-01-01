@@ -8,7 +8,12 @@
 #include <cstdio>
 #include <cstring>
 
+// note4_leave_test.cpp runs the other boards' leave path through this same harness.
+#if defined(KEYFERRY_BOARD_NOTE4)
+#include "keyferry/local_management_coordinator.h"
+#else
 #define KEYFERRY_BOARD_EINK 1
+#endif
 
 namespace {
 std::uint64_t fake_ms{};
@@ -48,7 +53,12 @@ using hid::PointerReport;
 using protocol::MessageType;
 using x4::ExitState;
 
+#if defined(KEYFERRY_BOARD_NOTE4)
+constexpr bool kX4Classic = false;
+void RequestUsbReportService() { assert(false); }
+#else
 constexpr bool kX4Classic = true;
+#endif
 constexpr std::array<std::uint8_t, 32> kProfile{0x55};
 struct FakeTask {
   void (*entry)(void*){};
@@ -348,6 +358,11 @@ class HilRuntime final : public endpoint::Effects, public command::ResultSink,
   bool x4_fault_releasing_{}, x4_refresh_in_flight_{}, x4_panel_failed_{};
   bool disarm_acknowledged_{};
   protocol::ResultCode terminal_result_{};
+#if defined(KEYFERRY_BOARD_NOTE4)
+  struct { bool ready() const { return false; } } ble_hid_;
+  bool ble_transport_ready_{};
+  bool ended_released_{true};
+#endif
 };
 
 hil::ProvisioningAdapter* g_provisioning{};
@@ -355,7 +370,9 @@ std::atomic_bool g_ble_control_usb{};
 
 #define ESP_LOGE(...) static_cast<void>(0)
 #include "hil_usb_callbacks.inc"
+#if !defined(KEYFERRY_BOARD_NOTE4)
 #include "x4_application.inc"
+#endif
 #undef ESP_LOGE
 
 void HoldWithLiveSession(HilRuntime& runtime) {
@@ -366,6 +383,10 @@ void HoldWithLiveSession(HilRuntime& runtime) {
   runtime.HoldKey();
 }
 
+}  // namespace
+
+#if !defined(KEYFERRY_BOARD_NOTE4)
+namespace {
 void WatchdogTimeoutRequiresUnplug() {
   HilRuntime runtime;
   HoldWithLiveSession(runtime);
@@ -672,3 +693,4 @@ int main() {
   MismatchedCompletionCannotConfirmRelease();
   std::puts("x4_release_test: 14 cases passed");
 }
+#endif

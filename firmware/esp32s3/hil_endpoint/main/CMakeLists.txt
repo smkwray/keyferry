@@ -24,8 +24,8 @@ idf_component_register(
     PRIV_REQUIRES esp_psram
 )
 
-# Linked only when the selected board is a handheld (see the project CMakeLists).
-idf_component_optional_requires(PRIVATE kf_handheld)
+# Linked only when the selected board is a handheld or a NOTE4 (see the project CMakeLists).
+idf_component_optional_requires(PRIVATE kf_handheld kf_note4)
 if(KEYFERRY_BOARD STREQUAL "x4_classic")
     target_sources(${COMPONENT_LIB} PRIVATE "x4_board.cpp" "x4_display.cpp")
     idf_component_optional_requires(PRIVATE esp_driver_spi spi_flash)
