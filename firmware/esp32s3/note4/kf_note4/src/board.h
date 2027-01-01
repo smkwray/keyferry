@@ -1,4 +1,4 @@
-// The NOTE4's own hardware apart from the panel and the microphone: power latch, buttons, battery,
+// The NOTE4's own hardware apart from the panel and the audio chip: power latch, buttons, battery,
 // LED, clock chip and sleep.
 #pragma once
 
@@ -32,12 +32,13 @@ struct Power {
 };
 Power ReadPower();
 
-void BlinkLed();  // three times, in the background
+void BlinkLed(int times);  // in the background; 0 stops
 void SetLed(bool on);
 
 // Rail of the audio chip, and of the I2C pull-ups. On while anyone who switched it on needs it.
 void AudioPower(bool on);
 i2c_master_bus_handle_t I2cBus();
+void SpeakerPower(bool on);  // the amplifier
 
 // Light sleep until `until_ms`, a button, or a change of the charger. Only on battery: it drops USB.
 // Returns soon while a button is down, the LED blinks or a computer is attached.

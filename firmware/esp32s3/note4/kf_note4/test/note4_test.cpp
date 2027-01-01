@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "chime.h"
 #include "dashboard.h"
 #include "deck.h"
 #include "screens.h"
@@ -63,6 +64,7 @@ struct FrameSpec {
   Binding tap[3] = {};
   Binding hold[3] = {};
   bool raw = false;
+  std::uint32_t alarm = 0;
 };
 
 struct DeckSpec {
@@ -116,7 +118,7 @@ Bytes Encode(const DeckSpec& spec) {
         put(table, set[i].argument, 1);
       }
     }
-    put(table, 0, 4);
+    put(table, frame.alarm, 4);
     blocks.insert(blocks.end(), picture.begin(), picture.end());
   }
   for (int i = 0; i < spec.actions; ++i) table.insert(table.end(), 16, static_cast<std::uint8_t>(0xA0 + i));
@@ -297,7 +299,8 @@ void TestDeckRejects() {
   CHECK(!with(frame1 + 4, 0, 4) && !with(frame1 + 4, 0xFFFFFFFF, 4) && !with(frame1 + 4, 3, 4));
   CHECK(!with(frame1 + 8, 100, 4));                            // a key used twice
   CHECK(!with(frame1 + 12, 2, 1) && !with(frame1 + 12, 0, 1) && !with(frame1 + 13, 2, 1));
-  CHECK(!with(frame1 + 16, 3, 1) && !with(frame1 + 17, 1, 1) && !with(frame1 + 35, 1, 1));
+  CHECK(!with(frame1 + 16, 3, 1) && !with(frame1 + 17, 1, 1));
+  CHECK(with(frame1 + 32, 0xFFFFFFFF, 4));                     // an alarm may be at any time
   CHECK(!with(frame1 + 20, 7, 1));                             // unknown kind
   CHECK(!with(frame1 + 21, 3, 1));                             // frame out of range
   CHECK(!with(frame1 + 30, 2 | 2 << 8, 2));                    // action out of range
@@ -509,15 +512,32 @@ constexpr std::int64_t kFastMs = 300;
 // Plays the device around the state machine: performs its steps, with refreshes that take time.
 struct Bench {
   explicit Bench(bool configured = true, bool keyferry = true)
-      : dashboard(std::make_unique<Dashboard>(Utc, configured, keyferry)) {}
+      : rung(std::make_unique<RungAlarms>()),
+        dashboard(std::make_unique<Dashboard>(Utc, rung.get(), configured, keyferry)) {}
 
-  Step Ask() { return dashboard->Next(Time{now, unix_base == 0 ? 0 : unix_base + now}); }
+  Time Clock() const { return {now, unix_base == 0 ? 0 : unix_base + now}; }
+  Step Ask() { return dashboard->Next(Clock()); }
 
   // Performs refreshes until something else is due: waiting, or a step the test must answer.
   Step Run() {
     for (int i = 0; i < 50; ++i) {
       const Step step = Ask();
-      if (step.kind != Step::Kind::kDraw) return step;
+      if (step.kind == Step::Kind::kRing) {
+        CHECK(!ringing);
+        ringing = true;
+        rings.push_back({now, now});
+        continue;
+      }
+      if (step.kind == Step::Kind::kStopRinging) {
+        CHECK(ringing);
+        ringing = false;
+        rings.back().second = now;
+        continue;
+      }
+      if (step.kind != Step::Kind::kDraw) {
+        CHECK(!ringing || step.kind == kWait || step.kind == kRequest || step.kind == Step::Kind::kRefuseUpdate);
+        return step;
+      }
       draws.push_back(step);
       CHECK(!step.full || !step.fast);
       now += step.full ? kFullMs : step.fast ? kFastMs : kPartialMs;
@@ -553,7 +573,7 @@ struct Bench {
   void Answer(Reply reply, const Bytes* bytes = nullptr) {
     Deck deck;
     if (bytes != nullptr) CHECK(deck.Load(bytes->data(), bytes->size()));
-    dashboard->OnReply(reply, deck, now);
+    dashboard->OnReply(reply, deck, Clock());
   }
   void Down(Button button) { dashboard->OnButton(button, true, now); }
   void Up(Button button) { dashboard->OnButton(button, false, now); }
@@ -571,16 +591,20 @@ struct Bench {
     bool down;
     std::int64_t at;
   };
+  std::unique_ptr<RungAlarms> rung;
   std::unique_ptr<Dashboard> dashboard;
   std::int64_t now = 0;
   std::int64_t unix_base = 0;
   std::vector<Step> draws;
+  std::vector<std::pair<std::int64_t, std::int64_t>> rings;  // from and to
+  bool ringing = false;
   std::vector<Edge> during_draw;
 };
 
 // Connected and showing the start frame for a second.
-Bench Started(const Bytes& deck, bool keyferry = true) {
+Bench Started(const Bytes& deck, bool keyferry = true, std::int64_t unix_base = 0) {
   Bench bench(true, keyferry);
+  bench.unix_base = unix_base;
   CHECK(bench.Run().kind == kRequest);
   bench.now = 1500;
   bench.Answer(Reply::kDeck, &deck);
@@ -1193,24 +1217,337 @@ void TestPower() {
   CHECK(bench.Shows(0xF0));
 }
 
-// Random use: the machine never spins, never has two requests out, and always ends up waiting.
+// --- Alarms --------------------------------------------------------------------------------------
+
+constexpr std::int64_t kUnixBase = 1800000000000LL;
+constexpr std::uint32_t At(std::int64_t ms) { return static_cast<std::uint32_t>((kUnixBase + ms) / 1000); }
+
+// The sample deck with alarms on its second and third frame.
+DeckSpec Alarms(std::int64_t second, std::int64_t third = 0) {
+  static std::uint8_t id = 100;
+  DeckSpec spec = Sample();
+  spec.id = id++;
+  spec.frames[1].alarm = At(second);
+  if (third != 0) spec.frames[2].alarm = At(third);
+  return spec;
+}
+
+Bench Timed(const Bytes& deck) { return Started(deck, true, kUnixBase); }
+
+// Waits for the next poll and answers it.
+void Polled(Bench& bench, const Bytes& deck) {
+  const Step step = bench.For(20000);
+  CHECK(step.kind == kRequest && step.request == RequestKind::kPoll);
+  bench.Answer(Reply::kDeck, &deck);
+}
+
+using Rings = std::vector<std::pair<std::int64_t, std::int64_t>>;
+
+void TestAlarms() {
+  // On battery, without the network and without a clock that wakes it: to the millisecond, before the refresh,
+  // for a minute, and once.
+  DeckSpec spec = Alarms(100000);
+  spec.frames[0].clock = false;
+  spec.poll_battery = 3600;
+  const Bytes plain = Encode(spec);
+  Bench bench = Timed(plain);
+  bench.dashboard->OnPower(false, 3900, bench.now);
+  CHECK(bench.Run().until_ms == 100000);
+  CHECK(bench.Until(100000).kind == kWait && bench.ringing && bench.Shows(0xF1));
+  CHECK(bench.For(300000).kind == kWait && bench.rings == Rings({{100000, 160000}}));
+  CHECK(bench.Shows(0xF0));  // the frame's idle time counts from the end
+
+  // Any press silences and does nothing else, however long it is; the next one is a press like any other.
+  const Bytes deck = Encode(Alarms(100000));
+  for (const Button button : {Button::kUp, Button::kDown, Button::kOk}) {
+    bench = Timed(deck);
+    bench.Quietly(105000 - bench.now);
+    CHECK(bench.ringing && bench.Shows(0xF1));
+    bench.Down(button);
+    CHECK(!bench.dashboard->HoldCounts() && bench.Quietly(2000).kind == kWait && bench.Shows(0xF1));
+    CHECK(bench.rings == Rings({{100000, 105000}}));
+    bench.Up(button);
+    CHECK(bench.Quietly(3000).kind == kWait && bench.Shows(0xF1));
+  }
+  bench.Down(Button::kOk);
+  CHECK(bench.Quietly(1000).request == RequestKind::kAct);
+
+  // Without the time, never.
+  bench = Started(deck);
+  bench.Quietly(300000);
+  CHECK(bench.rings.empty());
+}
+
+void TestSeveralAlarms() {
+  // At the same time and during one another: one after the other, also when nobody comes.
+  DeckSpec spec = Alarms(100000, 100000);
+  spec.frames[0].alarm = At(130000);
+  const Bytes deck = Encode(spec);
+  Bench bench = Timed(deck);
+  bench.Quietly(159000 - bench.now);
+  CHECK(bench.Shows(0xF1));
+  bench.Quietly(60000);
+  CHECK(bench.Shows(0xF2));
+  bench.Quietly(300000);
+  CHECK(bench.Shows(0xF0) && bench.rings == Rings({{100000, 160000}, {160000, 220000}, {220000, 280000}}));
+  // Each needs its own press.
+  bench = Timed(deck);
+  bench.Quietly(101000 - bench.now);
+  bench.Tap(Button::kOk);
+  bench.Quietly(1000);
+  CHECK(bench.ringing && bench.Shows(0xF2) && bench.rings.size() == 2);
+  bench.Tap(Button::kOk);
+  bench.Quietly(1000);
+  CHECK(!bench.ringing);
+  bench.Quietly(130000 - bench.now);
+  CHECK(bench.ringing && bench.Shows(0xF0) && bench.rings.back().first == 130000);
+
+  // More than the device remembers still come to an end.
+  spec.frames = std::vector<FrameSpec>(20, FrameSpec(spec.frames[1]));
+  for (std::uint32_t i = 0; i < 20; ++i) spec.frames[i].key = i;
+  const Bytes many = Encode(spec);
+  bench = Timed(many);
+  bench.Quietly(3600000);
+  CHECK(!bench.ringing && bench.rings.size() >= 16 && bench.rings.size() <= 20);
+}
+
+void TestAlarmOnce() {
+  const Bytes deck = Encode(Alarms(100000));
+  const Bytes same = Encode(Alarms(100000));
+  const Bytes later = Encode(Alarms(140000));
+  Bench bench = Timed(deck);
+  bench.Quietly(101000 - bench.now);
+  bench.Tap(Button::kOk);
+  Polled(bench, same);
+  bench.Quietly(15000);
+  CHECK(bench.rings.size() == 1);
+  // After a restart too, which forgets everything else.
+  for (const bool kept : {true, false}) {
+    Bench again;
+    again.unix_base = kUnixBase + 110000;
+    if (kept) *again.rung = *bench.rung;
+    CHECK(again.Run().kind == kRequest);
+    again.Answer(Reply::kDeck, &same);
+    again.Quietly(10000);
+    CHECK(again.ringing == !kept);
+  }
+  // Another time on the same frame is another alarm.
+  Polled(bench, later);
+  bench.Quietly(150000 - bench.now);
+  CHECK(bench.ringing && bench.rings.size() == 2 && bench.rings.back().first == 140000);
+}
+
+void TestAlarmWaits() {
+  const Bytes deck = Encode(Alarms(30000));
+  // For a button that may still become a hold.
+  Bench bench = Timed(deck);
+  bench.Tap(Button::kDown);
+  bench.Quietly(29700 - bench.now);
+  CHECK(bench.Shows(0xF1));
+  bench.Down(Button::kOk);
+  Step step = bench.Quietly(1000);
+  CHECK(step.request == RequestKind::kAct && bench.now == 30200);
+  CHECK(bench.ringing && bench.rings == Rings({{30200, 30200}}));
+  bench.Up(Button::kOk);
+  bench.For(1000);
+  CHECK(bench.ringing && bench.Patched() == 0xF1);  // no busy patch on the alarm's screen
+  // What became of the decision comes after the alarm, good or bad.
+  DeckSpec answer = Alarms(30000);
+  answer.start = 2;
+  const Bytes answered = Encode(answer);
+  bench.Answer(Reply::kDeck, &answered);
+  bench.For(1000);
+  CHECK(bench.ringing && bench.Shows(0xF1));
+  bench.Tap(Button::kUp);
+  bench.Run();
+  CHECK(!bench.ringing && bench.Shows(0xF2));
+
+  // For a recording, and then for no longer.
+  bench = Timed(deck);
+  bench.Tap(Button::kDown);
+  bench.Run();
+  bench.Tap(Button::kDown);
+  bench.Quietly(29000 - bench.now);
+  CHECK(bench.Shows(0xF2));
+  bench.Down(Button::kOk);
+  CHECK(bench.Quietly(1000).kind == Step::Kind::kRecord && bench.now == 29400);
+  step = bench.Quietly(70000);
+  CHECK(step.kind == Step::Kind::kStopRecording && bench.rings.empty() && bench.now == 89400);
+  bench.dashboard->OnRecorded(true, bench.now);
+  const std::int64_t over = bench.now;
+  CHECK(bench.Run().request == RequestKind::kVoice && bench.rings == Rings({{over, over}}));
+  // Unanswered, the recording is sent again, and its failure shows after the alarm.
+  for (int i = 0; i < 2; ++i) {
+    bench.Answer(Reply::kNoAnswer);
+    CHECK(bench.For(2000).request == RequestKind::kVoice);
+  }
+  bench.Answer(Reply::kNoAnswer);
+  CHECK(bench.For(5000).kind == kWait && bench.ringing && bench.Shows(0xF1) && bench.Patched() == 0xF1);
+  bench.Up(Button::kOk);
+  CHECK(bench.ringing);
+  bench.Tap(Button::kOk);
+  bench.Run();
+  CHECK(!bench.ringing && bench.Shows(0xF2) && bench.Patched() == 0x22);
+
+  // For a refresh.
+  bench = Timed(deck);
+  bench.Quietly(29900 - bench.now);
+  bench.Tap(Button::kDown);
+  bench.Quietly(1000);
+  CHECK(bench.rings == Rings({{29980 + kFastMs, 29980 + kFastMs}}) && bench.ringing);
+}
+
+void TestAlarmDecks() {
+  const Bytes none = Encode(Sample());
+  // One that comes late still rings within a minute, and only then.
+  for (const std::int64_t late : {60000, 61000}) {
+    Bench bench = Timed(none);
+    bench.Quietly(200000 - bench.now);
+    const Step step = bench.For(20000);
+    CHECK(step.kind == kRequest);
+    bench.now = (bench.now + 999) / 1000 * 1000;
+    const Bytes deck = Encode(Alarms(bench.now - late));
+    const std::int64_t came = bench.now;
+    bench.Answer(Reply::kDeck, &deck);
+    bench.Quietly(5000);
+    CHECK(bench.ringing == (late == 60000) && (!bench.ringing || bench.rings[0].first == came));
+  }
+  // The clock was behind: the alarm was there in time.
+  const Bytes deck = Encode(Alarms(100000));
+  Bench bench = Timed(deck);
+  CHECK(bench.For(20000).kind == kRequest);
+  bench.unix_base += 200000;
+  bench.Answer(Reply::kUnchanged);
+  bench.Run();
+  CHECK(bench.ringing);
+
+  // While it rings: the same alarm in another deck goes on, and one that is gone or moved stops.
+  DeckSpec moved = Alarms(100000);
+  std::swap(moved.frames[1], moved.frames[2]);
+  DeckSpec gone = Sample();
+  gone.frames.resize(1);
+  gone.frames[0].tap[1] = {};
+  const struct {
+    DeckSpec spec;
+    bool rings;
+    std::uint8_t shows;
+  } kCases[] = {{moved, true, 0xF1}, {Sample(), false, 0xF1}, {Alarms(300000), false, 0xF1}, {gone, false, 0xF0}};
+  for (const auto& next : kCases) {
+    bench = Timed(deck);
+    bench.Quietly(101000 - bench.now);
+    const Bytes bytes = Encode(next.spec);
+    Polled(bench, bytes);
+    bench.Run();
+    CHECK(bench.ringing == next.rings && bench.Shows(next.shows));
+  }
+}
+
+void TestAlarmAndCommands() {
+  const auto commanded = [](DeckSpec spec, Choice command) {
+    spec.command = command;
+    spec.command_number = 5;
+    return Encode(spec);
+  };
+  const Bytes deck = Encode(Alarms(100000));
+  // An update is refused while it rings and shortly before.
+  const Bytes update = commanded(Alarms(100000), Choice::kUpdate);
+  for (const std::int64_t at : {101000, 20000}) {
+    Bench bench = Timed(deck);
+    bench.Quietly(at - bench.now);
+    Polled(bench, update);
+    CHECK(bench.Run().kind == Step::Kind::kRefuseUpdate && bench.ringing == (at > 100000));
+    bench.Quietly(150000 - bench.now);
+    CHECK(bench.ringing && bench.rings.size() == 1);
+  }
+  const Bytes far = commanded(Alarms(300000), Choice::kUpdate);
+  Bench bench = Timed(deck);
+  Polled(bench, far);
+  CHECK(bench.Run().kind == Step::Kind::kUpdate);
+  // Keyferry and a restart wait until it is silent.
+  for (const auto& [command, kind] : {std::pair{Choice::kKeyferry, Step::Kind::kKeyferry},
+                                      std::pair{Choice::kRestart, Step::Kind::kRestart}}) {
+    const Bytes bytes = commanded(Alarms(100000), command);
+    bench = Timed(deck);
+    bench.Quietly(100000 - bench.now);
+    Polled(bench, bytes);
+    CHECK(bench.Quietly(2000).kind == kWait && bench.ringing);
+    CHECK(bench.Quietly(100000).kind == kind && bench.rings == Rings({{100000, 160000}}));
+  }
+  // An empty battery ends it.
+  bench = Timed(deck);
+  bench.Quietly(101000 - bench.now);
+  for (int i = 0; i < 2; ++i) bench.dashboard->OnPower(false, 3300, bench.now);
+  CHECK(bench.Run().kind == Step::Kind::kPowerOff && !bench.ringing);
+
+  // The one for a test, on any screen.
+  bench = Bench(false);
+  bench.Quietly(10000);
+  bench.dashboard->Ring(bench.now, 5000);
+  const std::int64_t from = bench.now;
+  CHECK(bench.Quietly(10000).kind == kWait && bench.rings == Rings({{from, from + 5000}}));
+}
+
+void TestChime() {
+  Chime chime;
+  constexpr std::size_t kBlock = 320;
+  std::vector<std::int16_t> samples(kBlock * 50 * 60);
+  for (std::size_t at = 0; at < samples.size(); at += kBlock) chime.Fill(&samples[at], kBlock, false);
+  const auto peak = [&](double from, double to) {
+    int most = 0;
+    for (auto i = static_cast<std::size_t>(from * kChimeRate); i < static_cast<std::size_t>(to * kChimeRate); ++i) {
+      most = std::max(most, std::abs(samples[i]));
+    }
+    return most;
+  };
+  // Softer at first, then as loud as it can be without clipping, with pauses, and the same every time.
+  CHECK(peak(0, 2) > 13000 && peak(0, 2) < 17000);
+  CHECK(peak(2, 60) > 29000 && peak(2, 60) < 31500 && peak(58, 60) == peak(2, 4));
+  CHECK(peak(3.6, 4) < 1500 && std::abs(samples[0]) < 100);
+  CHECK(peak(0, 0.001) < 4000);  // it swells
+  // The end fades.
+  Chime ending;
+  for (int i = 0; i < 20; ++i) ending.Fill(samples.data(), kBlock, i == 19);
+  CHECK(std::abs(samples[kBlock - 1]) < 200);
+}
+
+// Random use: the machine never spins, never has two requests out, and always ends up waiting. No alarm rings
+// early or twice, or while anything else uses the audio chip.
 void TestRandomUse() {
   DeckSpec other = Sample();
   other.id = 9;
   other.start = 1;
   other.alert = 1;
   other.frames[0].fill = 0xE0;
-  const Bytes decks[] = {Encode(Sample()), Encode(other)};
   std::mt19937 random(11);
+  std::size_t rings = 0;
   const auto one_in = [&](unsigned n) { return random() % n == 0; };
   for (int round = 0; round < 300; ++round) {
     Bench bench;
-    bench.unix_base = 1800000000000LL;
+    bench.unix_base = kUnixBase;
+    DeckSpec specs[] = {Sample(), other, other};
+    for (DeckSpec& spec : specs) {
+      if (round % 2 == 0) spec.frames[0].hold[1] = {};  // stays on for longer
+      for (FrameSpec& frame : spec.frames) frame.alarm = one_in(2) ? 0 : At(random() % 2000000);
+    }
+    specs[2].id = 10;
+    specs[2].command_number = 1;
+    specs[2].command = one_in(2) ? Choice::kUpdate : Choice::kKeyferry;
+    const Bytes decks[] = {Encode(specs[0]), Encode(specs[1]), Encode(specs[2])};
     bool down[3] = {};
     bool flying = false;
     bool recording = false;
     for (int i = 0; i < 400; ++i) {
+      const std::size_t before = bench.rings.size();
       const Step step = bench.Run();
+      CHECK(!bench.ringing || (!recording && bench.now - bench.rings.back().first <= 62000));
+      if (bench.rings.size() > before) {
+        const auto& last = bench.rung->last[(bench.rung->count - 1) % 16];
+        CHECK(last.at <= At(bench.rings.back().first));
+        for (std::uint32_t j = 0; j + 1 < std::min(bench.rung->count, 16u); ++j) {
+          const auto& earlier = bench.rung->last[(bench.rung->count - 2 - j) % 16];
+          CHECK(earlier.at != last.at || earlier.key != last.key);
+        }
+      }
       if (step.kind == Step::Kind::kPowerOff) break;
       if (step.kind == kRequest) {
         CHECK(!flying);
@@ -1236,11 +1573,13 @@ void TestRandomUse() {
       if (flying && one_in(3)) {
         flying = false;
         const auto reply = static_cast<Reply>(random() % 5);
-        bench.Answer(reply, reply == Reply::kDeck ? &decks[random() % 2] : nullptr);
+        bench.Answer(reply, reply == Reply::kDeck ? &decks[random() % 3] : nullptr);
       }
       if (one_in(20)) bench.dashboard->OnPower(one_in(2), 3900, bench.now);
     }
+    rings += bench.rings.size();
   }
+  CHECK(rings > 100);
 }
 
 void TestScreens() {
@@ -1279,6 +1618,13 @@ int main(int argc, char** argv) {
   TestCommands();
   TestPollingAndStale();
   TestPower();
+  TestAlarms();
+  TestSeveralAlarms();
+  TestAlarmOnce();
+  TestAlarmWaits();
+  TestAlarmDecks();
+  TestAlarmAndCommands();
+  TestChime();
   TestRandomUse();
   TestScreens();
   std::puts("note4: ok");

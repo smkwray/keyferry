@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "deck.h"
 #include "screens.h"
@@ -13,6 +14,14 @@ namespace keyferry::note4 {
 struct Time {
   std::int64_t ms = 0;       // since start, including sleep
   std::int64_t unix_ms = 0;  // 0 = unknown
+};
+
+// The alarms that rang last. The caller keeps them through a restart.
+struct RungAlarms {
+  std::uint32_t count;
+  struct {
+    std::uint32_t key, at;
+  } last[16];
 };
 
 // Converts to local time in a POSIX time zone.
@@ -36,6 +45,8 @@ struct Step {
     kBlink,          // three LED blinks
     kRecord,         // start recording
     kStopRecording,  // stop, then OnRecorded
+    kRing,           // start the chime and blink the LED
+    kStopRinging,
     kKeyferry,       // restart into Keyferry
     kRestart,
     kUpdate,         // show canvas and fetch firmware, ignoring buttons until done
@@ -53,16 +64,18 @@ struct Step {
 
 class Dashboard {
  public:
-  Dashboard(LocalClock local_clock, bool configured, bool has_keyferry);
+  Dashboard(LocalClock local_clock, RungAlarms* rung, bool configured, bool has_keyferry);
 
   void SetPending(bool pending) { pending_ = pending; }
   void OnButton(Button button, bool down, std::int64_t at_ms);
   void OnPower(bool external, int battery_mv, std::int64_t now_ms);
   // `deck` is used only with Reply::kDeck. Its bytes must stay until the next reply's deck is taken;
   // no request is issued between a reply and the moment its deck is in use.
-  void OnReply(Reply reply, const Deck& deck, std::int64_t now_ms);
+  void OnReply(Reply reply, const Deck& deck, const Time& time);
   void OnRecorded(bool usable, std::int64_t now_ms);
   void OnDrawn(bool ok, std::int64_t now_ms);
+  // For a test, without an alarm.
+  void Ring(std::int64_t now_ms, std::int64_t length_ms);
 
   // Every button edge up to `time` has to have been passed on.
   Step Next(const Time& time);
@@ -101,8 +114,13 @@ class Dashboard {
   void TakeDeck(bool answer, std::int64_t now);
   void Advance(const Time& time);
   void AdvanceBackground(const Time& time);
+  int FirstAlarm() const;
+  std::int64_t AlarmIn(const Time& time) const;
+  void RingAlarm(std::int64_t now);
+  void StopRinging(std::int64_t now);
   bool Waiting() const { return posting_ || user_fetch_; }
   bool RepeatOver(std::int64_t now) const;
+  bool RepeatNext(std::int64_t now) const;
   bool ClockShown() const;
   bool PatchNow(Patch* patch) const;
   void Compose();
@@ -111,6 +129,7 @@ class Dashboard {
   std::int64_t WakeAt(const Time& time) const;
 
   LocalClock local_clock_;
+  RungAlarms* rung_;
   bool configured_;
   bool has_keyferry_;
 
@@ -162,6 +181,12 @@ class Dashboard {
   bool record_step_ = false;
   bool stop_step_ = false;
   std::int64_t record_from_ = 0;
+
+  std::int64_t alarms_from_ = std::numeric_limits<std::int64_t>::max();  // Unix ms; earlier ones came too late
+  bool ringing_ = false;
+  bool sounding_ = false;  // what the caller was last told
+  std::int64_t ring_until_ = 0;
+  std::uint32_t ring_alarm_ = 0;  // when it was due
 
   bool blink_step_ = false;
   bool keyferry_step_ = false;

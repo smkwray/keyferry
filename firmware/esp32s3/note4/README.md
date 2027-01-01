@@ -1,8 +1,8 @@
 # ZecTrix NOTE4 dashboard
 
-Firmware that turns a ZecTrix NOTE4 (ESP32-S3, 4.2" e-ink screen, three buttons, microphone, battery)
-into a dashboard. A host draws the screens and the device shows them, keeps the clock, and sends back
-what the user decides. This is the device's side only: [DECK.md](DECK.md) describes what a host has to
+Firmware that turns a ZecTrix NOTE4 (ESP32-S3, 4.2" e-ink screen, three buttons, microphone, speaker,
+battery) into a dashboard. A host draws the screens and the device shows them, keeps the clock, rings alarms, and
+sends back what the user decides. This is the device's side only: [DECK.md](DECK.md) describes what a host has to
 provide.
 
 - `kf_note4/` is the dashboard as an ESP-IDF component. In a Keyferry image, the device runs either the
@@ -77,6 +77,12 @@ hold OK to come back; it also comes back by itself after half an hour without a 
 restart the device and switch it to Keyferry over the network, but not turn it off. While the USB cable is plugged in the device can't turn itself off; it waits, and a
 press starts it again.
 
+## Alarms
+
+The host can give a screen an alarm time. The device then shows that screen, chimes and blinks its light, also on
+battery and while the host can't be reached. Any button silences it, and it stops by itself after a minute.
+Nothing rings in Keyferry, while the device is off, or after a restart until the host has been reached again.
+
 ## Security
 
 The device trusts one certificate, stored at setup, and checks the name in it. There is no other trust
@@ -84,11 +90,11 @@ store and no unencrypted mode. Anyone who can plug in a USB cable can replace th
 and the stored Wi-Fi password and token are not encrypted in flash: revoke the token on the host if the
 device is lost.
 
-`-DKEYFERRY_NOTE4_TEST=ON` adds serial commands that press the buttons and read the screen. A computer
+`-DKEYFERRY_NOTE4_TEST=ON` adds serial commands that press the buttons, read the screen and ring the chime. A computer
 attached to such a build can approve things, so use it for tests only.
 
 ## Tests
 
-`python scripts/check.py` runs the host tests of the deck parser, the dashboard logic and the settings
+`python scripts/check.py` runs the host tests of the deck parser, the dashboard logic, the chime and the settings
 format (`kf_note4/test/`) with the rest of the project's checks. Run
 `python firmware/esp32s3/note4/kf_note4/test/test_sign.py` with `cryptography` to check signing.

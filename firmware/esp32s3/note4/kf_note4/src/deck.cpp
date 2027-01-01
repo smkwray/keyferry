@@ -169,8 +169,8 @@ bool DeckValid(const std::uint8_t* data, std::size_t size) {
     const std::uint32_t offset = U32(entry);
     const std::uint32_t length = U32(entry + 4);
     if (!block_fits(offset, length) || entry[12] > 1 || entry[13] > 1 || (entry[13] == 1 && clock == 0) ||
-        entry[16] >= frames || !Zero(entry + 17, 3) || !Zero(entry + 32, 4) ||
-        !BindingsValid(entry + 20, false, frames, actions) || !BindingsValid(entry + 26, true, frames, actions)) {
+        entry[16] >= frames || !Zero(entry + 17, 3) || !BindingsValid(entry + 20, false, frames, actions) ||
+        !BindingsValid(entry + 26, true, frames, actions)) {
       return false;
     }
     if (entry[12] == 0 ? length != kPictureBytes : !Unpack(data + offset, length, nullptr)) return false;
@@ -218,7 +218,7 @@ const std::uint8_t* Deck::frame(int index) const { return data_ + kHeaderBytes +
 std::uint32_t Deck::key(int index) const { return U32(frame(index) + 8); }
 
 int Deck::Find(std::uint32_t wanted) const {
-  for (int i = 0; i < data_[16]; ++i) {
+  for (int i = 0; i < frames(); ++i) {
     if (key(i) == wanted) return i;
   }
   return -1;
@@ -227,6 +227,7 @@ int Deck::Find(std::uint32_t wanted) const {
 bool Deck::shows_clock(int index) const { return frame(index)[13] != 0; }
 int Deck::idle_seconds(int index) const { return static_cast<int>(U16(frame(index) + 14)); }
 int Deck::idle_frame(int index) const { return frame(index)[16]; }
+std::uint32_t Deck::alarm(int index) const { return U32(frame(index) + 32); }
 
 Binding Deck::binding(int index, Button button, bool hold) const {
   const std::uint8_t* const pair = frame(index) + (hold ? 26 : 20) + 2 * static_cast<int>(button);

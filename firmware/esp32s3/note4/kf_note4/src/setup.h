@@ -26,13 +26,15 @@ void SaveAddress(const char* address);
 
 struct SerialHooks {
   void (*status)(char* text, std::size_t size) = nullptr;
-  // Only used by builds with KEYFERRY_NOTE4_TEST, which add three commands:
+  // Only used by builds with KEYFERRY_NOTE4_TEST, which add four commands:
   //   press <up|down|ok> <ms>   presses a button
   //   screen                    sends what the panel shows, in base64
   //   unplug <seconds>          leaves USB and behaves as on battery for that long
+  //   ring <seconds>            rings like an alarm for that long, or until a button is pressed
   void (*press)(Button button, bool down) = nullptr;
   const std::uint8_t* (*screen)() = nullptr;
   void (*unplug)(int seconds) = nullptr;
+  void (*ring)(int seconds) = nullptr;
 };
 bool SerialStart(const SerialHooks& hooks);
 

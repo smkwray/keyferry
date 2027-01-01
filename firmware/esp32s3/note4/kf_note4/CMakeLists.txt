@@ -1,4 +1,4 @@
-idf_component_register(SRCS "src/app.cpp" "src/board.cpp" "src/dashboard.cpp" "src/deck.cpp" "src/network.cpp"
+idf_component_register(SRCS "src/app.cpp" "src/board.cpp" "src/chime.cpp" "src/dashboard.cpp" "src/deck.cpp" "src/network.cpp"
                             "src/panel.cpp" "src/screens.cpp" "src/settings.cpp" "src/setup.cpp" "src/update.cpp" "src/voice.cpp"
                        INCLUDE_DIRS "include"
                        PRIV_REQUIRES app_update esp-tls esp_adc esp_app_format esp_driver_gpio esp_driver_i2c esp_driver_i2s

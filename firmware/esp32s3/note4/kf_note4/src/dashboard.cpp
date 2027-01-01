@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <limits>
+#include <iterator>
 
 namespace keyferry::note4 {
 namespace {
@@ -15,6 +15,10 @@ constexpr std::int64_t kFailedMs = 4000;
 constexpr std::int64_t kNoteMs = 4000;
 constexpr std::int64_t kQuietStartMs = 6000;  // before any local screen appears after power-up
 constexpr std::int64_t kRecordMaxMs = 60000;
+constexpr std::int64_t kRingMs = 60000;
+constexpr std::int64_t kAlarmLateMs = 60000;  // at most, when its deck arrives
+constexpr std::int64_t kUpdateMs = 180000;    // nothing can ring while one is fetched, written and started
+constexpr std::int64_t kNever = std::numeric_limits<std::int64_t>::max();
 constexpr std::int64_t kRepeatWindowMs = 15000;
 constexpr std::int64_t kRepeatDelayMs = 1000;
 constexpr int kMaxSends = 3;
@@ -31,8 +35,8 @@ constexpr int kMaxHandsOn = 40;               // even then
 
 }  // namespace
 
-Dashboard::Dashboard(LocalClock local_clock, bool configured, bool has_keyferry)
-    : local_clock_(local_clock), configured_(configured), has_keyferry_(has_keyferry) {
+Dashboard::Dashboard(LocalClock local_clock, RungAlarms* rung, bool configured, bool has_keyferry)
+    : local_clock_(local_clock), rung_(rung), configured_(configured), has_keyferry_(has_keyferry) {
   if (!configured) Show(Screen::kNotSetUp);
 }
 
@@ -73,8 +77,12 @@ void Dashboard::OnButton(Button button, bool down, std::int64_t at_ms) {
   Press& press = presses_[static_cast<int>(button)];
   if (down == press.down) return;
   if (down) {
-    press = Press{true, false, at_ms};
+    press = Press{true, ringing_, at_ms};
     last_press_ = at_ms;
+    if (ringing_) {  // the press does nothing else
+      StopRinging(at_ms);
+      return;
+    }
     may_repeat_ = false;
     for (const Press& other : presses_) {
       if (&other != &press && other.down) {
@@ -207,6 +215,12 @@ bool Dashboard::RepeatOver(std::int64_t now) const {
   return post_sends_ > 0 && (!may_repeat_ || now >= post_press_ + kRepeatWindowMs);
 }
 
+// The reply leaves it open whether the POST arrived, and there is time to send it again.
+bool Dashboard::RepeatNext(std::int64_t now) const {
+  return (reply_ == Reply::kNoAnswer || reply_ == Reply::kNoWifi) && post_sends_ < kMaxSends &&
+         !RepeatOver(now + kRepeatDelayMs);
+}
+
 // Back to the screen that was decided on, so that trying again means the same thing. A deck that came
 // since may have moved it or changed it: then nothing may be tried again under the patch.
 void Dashboard::GiveUpPost(std::int64_t now) {
@@ -240,13 +254,17 @@ void Dashboard::OnPower(bool external, int battery_mv, std::int64_t now_ms) {
   low_readings_ = !external && battery_mv > 0 && battery_mv < kLowBatteryMv ? low_readings_ + 1 : 0;
 }
 
-void Dashboard::OnReply(Reply reply, const Deck& deck, std::int64_t now_ms) {
+void Dashboard::OnReply(Reply reply, const Deck& deck, const Time& time) {
   // Applying a poll may wait until after a recording has ended.
   update_busy_ = recording_ || posting_;
   has_reply_ = true;
   reply_ = reply;
   if (reply == Reply::kDeck) incoming_ = deck;
-  if (reply == Reply::kDeck || reply == Reply::kUnchanged) last_contact_ = now_ms;
+  if (reply == Reply::kDeck || reply == Reply::kUnchanged) {
+    last_contact_ = time.ms;
+    // An alarm that is already waiting for its turn stays in time.
+    if (time.unix_ms > 0 && AlarmIn(time) > 0) alarms_from_ = time.unix_ms - kAlarmLateMs;
+  }
 }
 
 void Dashboard::ApplyReply(std::int64_t now) {
@@ -270,8 +288,7 @@ void Dashboard::ApplyReply(std::int64_t now) {
     posting_ = false;
     user_fetch_ = false;  // a fetch asked for meanwhile has its deck too
     SchedulePoll(now);
-  } else if (reply_ != Reply::kRefused && reply_ != Reply::kUnchanged && post_sends_ < kMaxSends &&
-             !RepeatOver(now + kRepeatDelayMs)) {
+  } else if (RepeatNext(now)) {
     post_at_ = now + kRepeatDelayMs;
     return;
   } else {
@@ -286,6 +303,7 @@ void Dashboard::TakeDeck(bool answer, std::int64_t now) {
   post_frame_ = -1;
   failed_frame_ = -1;
   if (!first && incoming_.alert() != deck_.alert()) blink_step_ = true;
+  if (ringing_ && (kept < 0 || incoming_.alarm(kept) != ring_alarm_)) StopRinging(now);
   const bool commanded = !first && incoming_.command_number() != deck_.command_number();
   deck_ = incoming_;
   if (kept >= 0) {
@@ -316,6 +334,51 @@ void Dashboard::OnRecorded(bool usable, std::int64_t now_ms) {
   StartPost(RequestKind::kVoice, now_ms, now_ms);
 }
 
+// --- Alarms --------------------------------------------------------------------------------------
+
+// The frame with the earliest alarm that is still to ring, or -1.
+int Dashboard::FirstAlarm() const {
+  int first = -1;
+  for (int i = 0; deck_.loaded() && i < deck_.frames(); ++i) {
+    const std::uint32_t at = deck_.alarm(i);
+    if (at == 0 || at * std::int64_t{1000} < alarms_from_ || (first >= 0 && at >= deck_.alarm(first))) continue;
+    const bool rang = std::any_of(std::begin(rung_->last), std::end(rung_->last),
+                                  [&](const auto& rung) { return rung.at == at && rung.key == deck_.key(i); });
+    if (!rang) first = i;
+  }
+  return first;
+}
+
+// Milliseconds until then, not above 0 once it is due.
+std::int64_t Dashboard::AlarmIn(const Time& time) const {
+  const int first = FirstAlarm();
+  return first < 0 || time.unix_ms <= 0 ? kNever : deck_.alarm(first) * std::int64_t{1000} - time.unix_ms;
+}
+
+void Dashboard::RingAlarm(std::int64_t now) {
+  const int frame = FirstAlarm();
+  auto& rung = rung_->last[rung_->count++ % std::size(rung_->last)];
+  // What is forgotten must not ring again.
+  alarms_from_ = std::max(alarms_from_, (rung.at + std::int64_t{1}) * 1000);
+  rung = {deck_.key(frame), deck_.alarm(frame)};
+  Go(frame, now);
+  Ring(now, kRingMs);
+}
+
+void Dashboard::Ring(std::int64_t now_ms, std::int64_t length_ms) {
+  if (ringing_ || recording_) return;
+  ringing_ = true;
+  ring_until_ = now_ms + length_ms;
+  ring_alarm_ = deck_.loaded() ? deck_.alarm(frame_) : 0;
+  dirty_ = true;  // without a patch
+}
+
+void Dashboard::StopRinging(std::int64_t now) {
+  ringing_ = false;
+  arrived_ = now;  // the idle time starts here
+  dirty_ = true;
+}
+
 // --- Time ----------------------------------------------------------------------------------------
 
 bool Dashboard::ClockShown() const { return screen_ == Screen::kDeck && deck_.shows_clock(frame_); }
@@ -336,9 +399,14 @@ void Dashboard::Advance(const Time& time) {
 
 void Dashboard::AdvanceBackground(const Time& time) {
   const std::int64_t now = time.ms;
-  if (has_reply_) ApplyReply(now);
-  if (posting_ && !in_flight_ && RepeatOver(now)) GiveUpPost(now);
-  if (low_readings_ >= kLowReadings) Show(Screen::kLowBattery);
+  if (ringing_ && now >= ring_until_) StopRinging(now);
+  // What became of a POST is shown once the alarm's screen has been.
+  if (has_reply_ && (!ringing_ || in_flight_kind_ == RequestKind::kPoll || RepeatNext(now))) ApplyReply(now);
+  if (posting_ && !in_flight_ && !ringing_ && RepeatOver(now)) GiveUpPost(now);
+  if (low_readings_ >= kLowReadings) {
+    Show(Screen::kLowBattery);
+    ringing_ = false;
+  }
   if (screen_ == Screen::kNothing && now >= kQuietStartMs) Show(problem_);
   if (screen_ == Screen::kNoKeyferry && now >= note_until_) Show(screen_after_note_);
   if (failed_ && now >= failed_until_) {
@@ -360,8 +428,12 @@ void Dashboard::AdvanceBackground(const Time& time) {
   }
   if (screen_ != Screen::kDeck) return;
 
+  // The next alarm starts anew, once the caller has ended the last one.
+  if (!ringing_ && !sounding_ && AlarmIn(time) <= 0) RingAlarm(now);
+
   const int idle = deck_.idle_seconds(frame_);
-  if (idle > 0 && !arriving_ && !Waiting() && now >= std::max(arrived_, last_press_) + idle * std::int64_t{1000}) {
+  if (idle > 0 && !arriving_ && !Waiting() && !ringing_ &&
+      now >= std::max(arrived_, last_press_) + idle * std::int64_t{1000}) {
     Go(deck_.idle_frame(frame_), now);
     arrived_ = now;  // a frame may name itself
   }
@@ -382,7 +454,7 @@ void Dashboard::AdvanceBackground(const Time& time) {
 // --- Drawing -------------------------------------------------------------------------------------
 
 bool Dashboard::PatchNow(Patch* patch) const {
-  if (screen_ != Screen::kDeck) return false;
+  if (screen_ != Screen::kDeck || ringing_) return false;
   if (recording_) {
     *patch = Patch::kListening;
   } else if (busy_shown_) {
@@ -498,7 +570,7 @@ void Dashboard::OnDrawn(bool ok, std::int64_t now_ms) {
 // --- What next -----------------------------------------------------------------------------------
 
 std::int64_t Dashboard::WakeAt(const Time& time) const {
-  std::int64_t at = std::numeric_limits<std::int64_t>::max();
+  std::int64_t at = kNever;
   const auto consider = [&](bool applies, std::int64_t when) {
     if (applies) at = std::min(at, when);
   };
@@ -510,13 +582,16 @@ std::int64_t Dashboard::WakeAt(const Time& time) const {
   const bool over = posting_ && RepeatOver(time.ms);
   consider(configured_ && !in_flight_ && !recording_ && !over, posting_ ? post_at_ : next_poll_);
   if (PressPending() || recording_) return at;  // the rest waits for the button
+  consider(ringing_, ring_until_);
   consider(screen_ == Screen::kNothing, kQuietStartMs);
   consider(screen_ == Screen::kNoKeyferry, note_until_);
   consider(failed_, failed_until_);
   consider(Waiting() && !busy_shown_, busy_from_);
   if (screen_ == Screen::kDeck) {
     const int idle = deck_.idle_seconds(frame_);
-    consider(idle > 0 && !Waiting(), std::max(arrived_, last_press_) + idle * std::int64_t{1000});
+    consider(idle > 0 && !Waiting() && !ringing_, std::max(arrived_, last_press_) + idle * std::int64_t{1000});
+    const std::int64_t alarm = AlarmIn(time);
+    consider(alarm != kNever && !ringing_, time.ms + alarm);
     consider(!stale_ && deck_.stale_seconds() > 0, last_contact_ + deck_.stale_seconds() * std::int64_t{1000});
     consider(ClockShown() && time.unix_ms > 0, time.ms + kMinuteMs - time.unix_ms % kMinuteMs);
   }
@@ -532,9 +607,14 @@ Step Dashboard::Next(const Time& time) {
   Advance(time);
   const bool leaving = screen_ == Screen::kOff || screen_ == Screen::kLowBattery;
   if (pending_) next_poll_ = std::min(next_poll_, last_poll_ + 15000);
+  if (ringing_ != sounding_) {  // before anything that restarts or records
+    sounding_ = ringing_;
+    step.kind = ringing_ ? Step::Kind::kRing : Step::Kind::kStopRinging;
+    return step;
+  }
   if (update_step_ && !leaving) {
     update_step_ = false;
-    if (pending_ || update_busy_ || posting_ || recording_) {
+    if (pending_ || update_busy_ || posting_ || recording_ || ringing_ || AlarmIn(time) < kUpdateMs) {
       step.kind = Step::Kind::kRefuseUpdate;
       return step;
     }
@@ -546,12 +626,12 @@ Step Dashboard::Next(const Time& time) {
     for (Press& press : presses_) press = {};
     return step;
   }
-  if (keyferry_step_ && !leaving) {
+  if (keyferry_step_ && !leaving && !ringing_) {
     keyferry_step_ = false;
     step.kind = Step::Kind::kKeyferry;
     return step;
   }
-  if (restart_step_ && !leaving) {
+  if (restart_step_ && !leaving && !ringing_) {
     restart_step_ = false;
     step.kind = Step::Kind::kRestart;
     return step;
@@ -581,7 +661,7 @@ Step Dashboard::Next(const Time& time) {
     step.repeat = posting_ && post_sends_ > 1;
     return step;
   }
-  if (blink_step_) {
+  if (blink_step_ && !ringing_) {
     blink_step_ = false;
     step.kind = Step::Kind::kBlink;
     return step;

@@ -164,6 +164,11 @@ void Handle(const char* line) {
     Answer("ok");
     usb_serial_jtag_wait_tx_done(kWriteTicks);
     g_hooks.unplug(std::atoi(line + 7));
+  } else if (std::strncmp(line, "ring ", 5) == 0 && g_hooks.ring != nullptr) {
+    const int seconds = std::atoi(line + 5);
+    const bool ok = seconds >= 1 && seconds <= 60;
+    if (ok) g_hooks.ring(seconds);
+    Answer(ok ? "ok" : "error ring <1 to 60>");
 #endif
   } else {
     Answer("error unknown command");

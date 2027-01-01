@@ -13,6 +13,7 @@ inline constexpr int kPanelStride = kPanelWidth / 8;
 inline constexpr std::size_t kPictureBytes = static_cast<std::size_t>(kPanelStride) * kPanelHeight;
 inline constexpr std::size_t kMaxDeckBytes = 1u << 20;
 inline constexpr std::size_t kTokenBytes = 16;
+inline constexpr int kDeckRevision = 2;  // of the format, for the host: 2 added alarms
 
 struct Rect {
   int x = 0;
@@ -52,11 +53,13 @@ class Deck {
   Choice command() const { return static_cast<Choice>(data_[92]); }
   const char* zone() const { return reinterpret_cast<const char*>(data_ + 40); }
 
+  int frames() const { return data_[16]; }
   std::uint32_t key(int frame) const;
   int Find(std::uint32_t key) const;  // -1 when no frame has it
   bool shows_clock(int frame) const;
   int idle_seconds(int frame) const;
   int idle_frame(int frame) const;
+  std::uint32_t alarm(int frame) const;  // Unix seconds, 0 = none
   Binding binding(int frame, Button button, bool hold) const;
   const std::uint8_t* token(int action) const;
 

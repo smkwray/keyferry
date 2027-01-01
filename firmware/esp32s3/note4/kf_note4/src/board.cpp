@@ -309,8 +309,9 @@ Power ReadPower() {
   return power;
 }
 
-void BlinkLed() {
-  if (g_led_steps.exchange(6) <= 0) esp_timer_start_periodic(g_led_timer, 150000);
+void BlinkLed(int times) {
+  // The last step switches it off and stops the timer.
+  if (g_led_steps.exchange(std::max(2 * times, 1)) <= 0) esp_timer_start_periodic(g_led_timer, 150000);
 }
 
 void SetLed(bool on) { gpio_set_level(kLed, on ? 0 : 1); }
@@ -325,6 +326,8 @@ void AudioPower(bool on) {
 }
 
 i2c_master_bus_handle_t I2cBus() { return g_i2c; }
+
+void SpeakerPower(bool on) { gpio_set_level(kSpeaker, on ? 1 : 0); }
 
 void LightSleep(std::int64_t until_ms) {
   const std::int64_t length = until_ms - NowMs();

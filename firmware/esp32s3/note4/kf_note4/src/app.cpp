@@ -53,6 +53,11 @@ struct BootChoice {
 };
 RTC_NOINIT_ATTR BootChoice g_boot_choice;
 RTC_NOINIT_ATTR std::uint32_t g_reset_cause;  // of a restart that was followed by a full one
+RTC_NOINIT_ATTR struct {
+  std::uint32_t magic;
+  RungAlarms alarms;
+} g_rung;
+constexpr std::uint32_t kRungMagic = 0x4B465247;
 constexpr std::uint32_t kKeyferryMagic = 0x4B464E34;
 constexpr std::uint32_t kMaxStarts = 3;
 constexpr std::int64_t kStableMs = 60000;
@@ -97,10 +102,10 @@ void CompleteReset() {
 // --- Dashboard -----------------------------------------------------------------------------------
 
 struct Event {
-  enum class Kind : std::uint8_t { kButton, kAnswer } kind;
+  enum class Kind : std::uint8_t { kButton, kAnswer, kRing } kind;
   Button button;
   bool down;
-  std::int64_t at_ms;
+  std::int64_t at_ms;  // kRing: for how long
   NetworkAnswer answer;
 };
 
@@ -120,6 +125,7 @@ bool g_updating = false;
 std::int64_t g_ignore_before = 0;
 std::atomic<std::int64_t> g_unplugged_until{0};  // only ever set by test builds
 bool g_recording = false;
+bool g_ringing = false;
 bool g_hold_shown = false;  // the LED is on for a button that is down
 std::int64_t g_warm_until = 0;
 int g_polls = 0;
@@ -131,6 +137,7 @@ bool g_drew_clock = false;  // or another small part, since the last sleep
 EXT_RAM_BSS_ATTR Settings g_settings;
 
 void OnButtonEdge(Button button, bool down, std::int64_t at_ms) {
+  if (down) RingHush();  // a refresh may keep the dashboard from saying so
   Event event{};
   event.kind = Event::Kind::kButton;
   event.button = button;
@@ -209,8 +216,9 @@ void SendRequest(const Step& step) {
     std::snprintf(battery, sizeof(battery), "mv=%d;pct=%d;", g_power.battery_mv, g_power.percent);
   }
   std::snprintf(request.report, sizeof(request.report),
-                "fw=%s;app=%s;update=%s;%spower=%s;up=%lld;asleep=%lld;radio=%lld;wakes=%d;polls=%d;full=%lu;partial=%lu",
-                esp_app_get_description()->version, g_app, UpdateStatus(), battery,
+                "deck=%d;fw=%s;app=%s;update=%s;%spower=%s;up=%lld;asleep=%lld;radio=%lld;wakes=%d;polls=%d;full=%lu;"
+                "partial=%lu",
+                kDeckRevision, esp_app_get_description()->version, g_app, UpdateStatus(), battery,
                 g_power.external ? "usb" : "battery", NowMs() / 1000LL,
                 AsleepMs() / 1000LL, ReadNetworkStatus().radio_ms / 1000LL, g_wakes, g_polls,
                 static_cast<unsigned long>(g_dashboard->full_refreshes()),
@@ -220,7 +228,7 @@ void SendRequest(const Step& step) {
 
 // The chip has nothing to do for most of a refresh, so on battery it sleeps meanwhile.
 void WaitForPanel(std::int64_t until_ms) {
-  if (g_power.external || g_recording || g_updating || NetworkBusy()) {
+  if (g_power.external || g_recording || g_ringing || g_updating || NetworkBusy()) {
     vTaskDelay(1);
   } else {
     LightSleep(until_ms);
@@ -281,8 +289,12 @@ void Take(const Event& event) {
     }
     return;
   }
+  if (event.kind == Event::Kind::kRing) {
+    g_dashboard->Ring(NowMs(), event.at_ms);
+    return;
+  }
   if (event.answer.unix_seconds > 0) SetUnixTime(event.answer.unix_seconds, event.answer.told_ms);
-  g_dashboard->OnReply(event.answer.reply, event.answer.deck, NowMs());
+  g_dashboard->OnReply(event.answer.reply, event.answer.deck, {NowMs(), UnixMs()});
 }
 
 // The panel already says so. USB power keeps the device running whatever the latch does; then a press
@@ -306,7 +318,7 @@ void Update(const Step& step, std::int64_t* next_power) {
   Event event{};
   do {
     xQueueReceive(g_events, &event, portMAX_DELAY);
-  } while (event.kind == Event::Kind::kButton);
+  } while (event.kind != Event::Kind::kAnswer);
   if (event.answer.reply == Reply::kInstalled) {
     PanelRest();
     RestartBoard();
@@ -328,7 +340,8 @@ bool Prepare(bool configured) {
   if (room == nullptr || g_decks[0] == nullptr || g_decks[1] == nullptr || g_voice == nullptr || g_events == nullptr) {
     return false;
   }
-  g_dashboard = new (room) Dashboard(LocalTime, configured, kHasKeyferry);
+  if (g_rung.magic != kRungMagic) g_rung = {kRungMagic, {}};
+  g_dashboard = new (room) Dashboard(LocalTime, &g_rung.alarms, configured, kHasKeyferry);
   g_dashboard->SetPending(PendingUpdate());
   const auto* sha = esp_app_get_description()->app_elf_sha256;
   std::snprintf(g_app, sizeof(g_app), "%02x%02x%02x%02x", sha[0], sha[1], sha[2], sha[3]);
@@ -340,6 +353,12 @@ bool Prepare(bool configured) {
     g_unplugged_until.store(NowMs() + seconds * 1000LL);
     PullUpUsb(false);  // so that the computer sees it go
     usb_serial_jtag_ll_phy_enable_pad(false);
+  };
+  serial.ring = [](int seconds) {
+    Event event{};
+    event.kind = Event::Kind::kRing;
+    event.at_ms = seconds * 1000LL;
+    xQueueSend(g_events, &event, portMAX_DELAY);
   };
   // Without this memory for what they hold, light sleep leaves the processors powered.
   if (esp_sleep_cpu_retention_init() != ESP_OK) ESP_LOGE(kTag, "sleep will use more power");
@@ -393,7 +412,7 @@ bool Prepare(bool configured) {
         } else {
           PanelRest();
         }
-        if (!g_power.external && !NetworkBusy() && uxQueueMessagesWaiting(g_events) == 0) {
+        if (!g_power.external && !g_ringing && !NetworkBusy() && uxQueueMessagesWaiting(g_events) == 0) {
           if (woke > 0 && g_drew_clock) g_times.awake_ms = static_cast<int>(NowMs() - woke);
           g_drew_clock = false;
           LightSleep(until);
@@ -415,7 +434,7 @@ bool Prepare(bool configured) {
         SendRequest(step);
         break;
       case Step::Kind::kBlink:
-        BlinkLed();
+        BlinkLed(3);
         break;
       case Step::Kind::kRecord:
         SetLed(true);  // at once; the panel takes a moment
@@ -427,6 +446,16 @@ bool Prepare(bool configured) {
         g_recording = false;
         SetLed(false);
         g_dashboard->OnRecorded(g_voice_bytes > 0, NowMs());
+        break;
+      case Step::Kind::kRing:
+        g_ringing = true;
+        BlinkLed(1000);  // until it stops
+        if (!RingStart()) ESP_LOGE(kTag, "the chime could not start");
+        break;
+      case Step::Kind::kStopRinging:
+        RingStop();
+        BlinkLed(0);
+        g_ringing = false;
         break;
       case Step::Kind::kRefuseUpdate:
         StartUpdate(false);

@@ -257,7 +257,7 @@ def run_cpp_check(compiler: str, *, only=None, inspect_executable=None) -> None:
                 "note4-test",
                 [ROOT / "firmware/esp32s3/note4/kf_note4/src"],
                 [ROOT / "firmware/esp32s3/note4/kf_note4" / name for name in (
-                    "src/deck.cpp", "src/dashboard.cpp", "src/screens.cpp", "src/settings.cpp",
+                    "src/chime.cpp", "src/deck.cpp", "src/dashboard.cpp", "src/screens.cpp", "src/settings.cpp",
                     "test/note4_test.cpp")],
             ),
             (
