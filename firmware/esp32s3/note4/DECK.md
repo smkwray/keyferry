@@ -155,8 +155,8 @@ The device allows two minutes for the body. Its exact `Content-Length` is 144 pl
 
 The dashboard needs external power or at least 50% battery and an update key installed over USB.
 It refuses commands during recording or a POST. The sequence must exceed the stored sequence.
-Before writing the inactive slot it checks the header and signature. It selects the new image only
-after the byte count, digest and ESP-IDF image checks pass. Button presses during transfer are ignored.
+It checks the header and signature, then receives the whole image and checks its length and digest before
+it writes the inactive slot. It selects the new image only after ESP-IDF's image checks pass. Button presses during transfer are ignored.
 
 | `update` | Meaning |
 | --- | --- |

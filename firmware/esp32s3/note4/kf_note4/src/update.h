@@ -54,7 +54,7 @@ const char* UpdateStatus();
 
 bool StartUpdate(bool allowed);
 void EndUpdate(bool refused);
-// The first bytes came with the HTTP head. Read the rest in bounded pieces.
+// The first bytes came with the HTTP head; `read` gets the rest.
 using ReadBody = std::size_t (*)(void*, std::size_t, std::int64_t);
 enum class Reply : std::uint8_t;
 Reply InstallUpdate(std::uint8_t* buffer, std::size_t have, std::size_t body_bytes,

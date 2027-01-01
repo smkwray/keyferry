@@ -4,7 +4,10 @@
 #include <atomic>
 
 #include "dashboard.h"
+#include "esp_heap_caps.h"
 #include "esp_ota_ops.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs.h"
 #include "psa/crypto.h"
 
@@ -60,6 +63,20 @@ bool Signed(const std::uint8_t* header) {
                   psa_verify_hash(key, PSA_ALG_ECDSA(PSA_ALG_SHA_256), hash, length, header + 80, 64) == PSA_SUCCESS;
   psa_destroy_key(key);
   return ok;
+}
+
+// Every 64 KB, the other tasks get a turn.
+bool Write(const esp_partition_t* slot, const std::uint8_t* image, std::size_t length) {
+  esp_ota_handle_t handle;
+  if (esp_ota_begin(slot, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) return false;
+  for (std::size_t at = 0; at < length; at += 65536) {
+    if (esp_ota_write(handle, image + at, std::min<std::size_t>(65536, length - at)) != ESP_OK) {
+      esp_ota_abort(handle);
+      return false;
+    }
+    vTaskDelay(1);
+  }
+  return esp_ota_end(handle) == ESP_OK;
 }
 
 }  // namespace
@@ -164,29 +181,24 @@ Reply InstallUpdate(std::uint8_t* buffer, std::size_t have, std::size_t body_byt
     return Reply::kRefused;
   }
 
-  const auto* slot = esp_ota_get_next_update_partition(nullptr);
-  esp_ota_handle_t handle;
-  if (slot == nullptr || slot->size != kSlotBytes || slot == esp_ota_get_running_partition() ||
-      esp_ota_begin(slot, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) {
-    return Reply::kNoAnswer;
-  }
-  psa_hash_operation_t hash = PSA_HASH_OPERATION_INIT;
-  bool ok = psa_hash_setup(&hash, PSA_ALG_SHA_256) == PSA_SUCCESS;
-  std::uint8_t* const chunk = buffer + kUpdateHeader;
+  // The whole image comes before the first write. Flash writes stop the radio's code, which would lose
+  // packets, and this way nothing unverified gets that far.
+  auto* const image = static_cast<std::uint8_t*>(heap_caps_malloc(header.length, MALLOC_CAP_SPIRAM));
+  if (image == nullptr) return Reply::kNoAnswer;
   std::size_t count = have - kUpdateHeader;
-  for (std::size_t left = header.length; ok && left > 0;) {
-    if (count == 0) count = read(chunk, std::min<std::size_t>(4096, left), deadline);
-    ok = count > 0 && count <= left && psa_hash_update(&hash, chunk, count) == PSA_SUCCESS &&
-         esp_ota_write(handle, chunk, count) == ESP_OK;
-    left -= count;
-    count = 0;
+  std::memcpy(image, buffer + kUpdateHeader, count);
+  while (count < header.length) {
+    const std::size_t got = read(image + count, header.length - count, deadline);
+    if (got == 0) break;
+    count += got;
   }
-  if (!ok || psa_hash_verify(&hash, buffer + 48, 32) != PSA_SUCCESS) {
-    psa_hash_abort(&hash);
-    esp_ota_abort(handle);
-    return Reply::kNoAnswer;
-  }
-  if (esp_ota_end(handle) != ESP_OK) return Reply::kNoAnswer;
+  const auto* slot = esp_ota_get_next_update_partition(nullptr);
+  const bool written = count == header.length &&
+                       psa_hash_compare(PSA_ALG_SHA_256, image, count, buffer + 48, 32) == PSA_SUCCESS &&
+                       slot != nullptr && slot->size == kSlotBytes && slot != esp_ota_get_running_partition() &&
+                       Write(slot, image, count);
+  heap_caps_free(image);
+  if (!written) return Reply::kNoAnswer;
   Record record = g_record;
   record.candidate = header.sequence;
   record.slot = slot->subtype;
