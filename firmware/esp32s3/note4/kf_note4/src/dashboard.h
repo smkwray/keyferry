@@ -36,11 +36,13 @@ struct Step {
     kRecord,         // start recording
     kStopRecording,  // stop, then OnRecorded
     kKeyferry,       // restart into Keyferry
+    kRestart,
     kPowerOff,       // the panel already shows the last picture
   };
   Kind kind = Kind::kWait;
   std::int64_t until_ms = 0;
   bool full = false;  // kDraw: a full refresh of the panel, otherwise a partial one of `area`
+  bool fast = false;  // or a quick one of the whole panel, for someone who is pressing buttons
   Rect area{};
   RequestKind request = RequestKind::kPoll;
   bool repeat = false;  // kRequest: the same POST again, for the same press
@@ -58,7 +60,10 @@ class Dashboard {
   void OnRecorded(bool usable, std::int64_t now_ms);
   void OnDrawn(bool ok, std::int64_t now_ms);
 
+  // Every button edge up to `time` has to have been passed on.
   Step Next(const Time& time);
+  // A button is down, and holding it on will do something.
+  bool HoldCounts() const;
 
   const Deck& deck() const { return deck_; }
   const std::uint8_t* canvas() const { return canvas_; }
@@ -77,7 +82,9 @@ class Dashboard {
 
   Binding BindingFor(Button button, bool hold) const;
   bool PressPending() const;
-  bool SawScreenBefore(std::int64_t press_ms) const;
+  std::int64_t HoldAt(Button button) const;
+  bool SawPicture(const Press& press) const;
+  bool HandsOn(std::int64_t now) const;
   void Do(Binding binding, std::int64_t press_ms, std::int64_t now);
   void Hold(Button button, std::int64_t now);
   void Go(int frame, std::int64_t now);
@@ -96,7 +103,7 @@ class Dashboard {
   bool PatchNow(Patch* patch) const;
   void Compose();
   bool SameOutside(const Rect& area) const;
-  Step DrawStep();
+  Step DrawStep(std::int64_t now);
   std::int64_t WakeAt(const Time& time) const;
 
   LocalClock local_clock_;
@@ -111,11 +118,10 @@ class Dashboard {
   int frame_ = 0;
   std::int64_t arrived_ = 0;
   bool arriving_ = false;
-  std::int64_t last_press_ = 0;
+  std::int64_t last_press_ = -1000000;  // long ago
   int clock_ = -1;  // minute of the day to draw, or -1
 
   Press presses_[kButtonCount];
-  bool tap_kept_ = false;  // one tap during the last refresh has been used
 
   bool external_ = true;
   int low_readings_ = 0;
@@ -155,6 +161,7 @@ class Dashboard {
 
   bool blink_step_ = false;
   bool keyferry_step_ = false;
+  bool restart_step_ = false;
 
   bool dirty_ = false;      // canvas_ may differ from the panel
   bool need_full_ = true;   // the panel's contents are unknown
@@ -162,15 +169,15 @@ class Dashboard {
   Rect patch_area_{};        // of the patch on the panel; no width when there is none
   bool covered_ = false;     // that patch hides part of what a decision is about
   bool failure_shown_ = false;  // that patch says a request failed
-  int drawn_frame_ = -1;
   bool drawing_clock_only_ = false;
   bool drawing_full_ = false;
+  bool drawing_fast_ = false;
   bool off_drawn_ = false;
-  std::int64_t drawn_at_ = 0;    // any refresh finished
   std::int64_t settled_at_ = 0;  // a refresh of more than the clock finished
   std::int64_t draw_retry_at_ = 0;
   std::int64_t last_full_ = 0;
   int partials_ = 0;  // since the last full refresh, without clock ticks
+  int fasts_ = 0;     // of any kind
   std::uint32_t full_refreshes_ = 0;
   std::uint32_t partial_refreshes_ = 0;
 

@@ -49,6 +49,7 @@ std::atomic<int> g_pending{0};  // requests whose answer is not delivered yet
 bool g_running = false;
 std::atomic<int> g_disconnect_reason{0};
 std::atomic<int> g_join_ms{0}, g_connect_ms{0}, g_answer_ms{0}, g_joins{0}, g_connects{0}, g_failures{0};
+std::atomic<std::int64_t> g_radio_since{0}, g_radio_ms{0};  // while it is on, and in total before that
 
 // The network task's own state.
 int g_network = 0;  // the one to try first
@@ -59,6 +60,9 @@ struct {
 } g_access_points[kMaxNetworks];
 char g_address[16] = "";  // the last one where the host answered
 esp_tls_t* g_tls = nullptr;
+// From the latest connection. Resuming it spares the next one most of the handshake. It is only in RAM, and
+// only a host that proved itself has the other half.
+esp_tls_client_session_t* g_session = nullptr;
 std::int64_t g_used_ms = 0;  // when the connection was last used
 
 // --- Wi-Fi ---------------------------------------------------------------------------------------
@@ -125,6 +129,7 @@ bool Join() {
   const std::int64_t start = NowMs();
   if (!g_radio.load()) {
     if (esp_wifi_start() != ESP_OK) return false;
+    g_radio_since.store(NowMs());
     g_radio.store(true);
   }
   for (int i = 0; i < g_settings->network_count; ++i) {
@@ -160,6 +165,11 @@ void Disconnect() {
   g_tls = nullptr;
 }
 
+void KeepSession(esp_tls_client_session_t* session) {
+  esp_tls_free_client_session(g_session);
+  g_session = session;
+}
+
 int Socket() {
   int fd = -1;
   return g_tls != nullptr && esp_tls_get_conn_sockfd(g_tls, &fd) == ESP_OK ? fd : -1;
@@ -183,12 +193,15 @@ bool ConnectTo(const char* address) {
   config.timeout_ms = kConnectTimeoutMs;
   config.ciphersuites_list = kCipherSuites;
   config.tls_version = ESP_TLS_VER_TLS_1_2;
+  config.client_session = g_session;
   g_tls = esp_tls_init();
   if (g_tls == nullptr) return false;
   if (esp_tls_conn_new_sync(address, static_cast<int>(std::strlen(address)), g_settings->port, &config, g_tls) != 1) {
     Disconnect();
+    KeepSession(nullptr);  // in case that was why
     return false;
   }
+  KeepSession(esp_tls_get_client_session(g_tls));
   const int on = 1;
   setsockopt(Socket(), IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
   g_connect_ms.store(static_cast<int>(NowMs() - start));
@@ -375,6 +388,7 @@ void RadioOff() {
   Disconnect();
   LeaveWifi();
   esp_wifi_stop();
+  g_radio_ms.fetch_add(NowMs() - g_radio_since.load());
   g_radio.store(false);
 }
 
@@ -428,7 +442,8 @@ bool NetworkBusy() { return g_radio.load() || g_pending.load() > 0; }
 NetworkStatus ReadNetworkStatus() {
   const bool connected = g_events != nullptr && Online();
   return {connected,           connected ? ReadRssi() : 0, g_join_ms.load(),  g_connect_ms.load(),
-          g_answer_ms.load(),  g_joins.load(),             g_connects.load(), g_failures.load()};
+          g_answer_ms.load(),  g_joins.load(),             g_connects.load(), g_failures.load(),
+          g_radio_ms.load() + (g_radio.load() ? NowMs() - g_radio_since.load() : 0)};
 }
 
 }  // namespace keyferry::note4

@@ -41,7 +41,8 @@ Settings can be replaced (`setup`) or erased (`forget`), but not read back.
 
 The host decides what the buttons do on its screens. On the screens the device draws by itself, tap OK to
 try again, hold the upper button for Keyferry, and hold the lower one to turn the device off. In Keyferry,
-hold OK to come back. While the USB cable is plugged in the device can't turn itself off; it waits, and a
+hold OK to come back; it also comes back by itself after half an hour without a controller. The host can
+restart the device and switch it to Keyferry over the network, but not turn it off. While the USB cable is plugged in the device can't turn itself off; it waits, and a
 press starts it again.
 
 ## Security

@@ -28,10 +28,10 @@ struct SerialHooks {
   // Only used by builds with KEYFERRY_NOTE4_TEST, which add three commands:
   //   press <up|down|ok> <ms>   presses a button
   //   screen                    sends what the panel shows, in base64
-  //   battery <0|1>             behaves as on battery, apart from sleeping, which would drop USB
+  //   unplug <seconds>          leaves USB and behaves as on battery for that long
   void (*press)(Button button, bool down) = nullptr;
   const std::uint8_t* (*screen)() = nullptr;
-  void (*battery)(bool on) = nullptr;
+  void (*unplug)(int seconds) = nullptr;
 };
 bool SerialStart(const SerialHooks& hooks);
 

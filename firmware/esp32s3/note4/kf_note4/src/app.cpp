@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_rom_sys.h"
+#include "esp_sleep.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -104,6 +105,7 @@ struct Event {
 
 constexpr std::int64_t kPowerEveryMs = 2000;
 constexpr std::int64_t kPowerEveryOnBatteryMs = 300000;  // and after every sleep
+constexpr std::int64_t kPanelWarmMs = 10000;             // after a press
 
 QueueHandle_t g_events = nullptr;
 Dashboard* g_dashboard = nullptr;
@@ -112,11 +114,14 @@ std::uint8_t* g_voice = nullptr;
 std::size_t g_voice_bytes = 0;
 char g_press[17] = "";
 Power g_power;
-std::atomic<bool> g_pretend_battery{false};  // only ever set by test builds
+std::atomic<std::int64_t> g_unplugged_until{0};  // only ever set by test builds
+bool g_recording = false;
+bool g_hold_shown = false;  // the LED is on for a button that is down
+std::int64_t g_warm_until = 0;
 int g_polls = 0;
 int g_wakes = 0;
 struct {
-  int full_ms, partial_ms, clock_ms, awake_ms;
+  int full_ms, partial_ms, fast_ms, clock_ms, awake_ms;
 } g_times;
 bool g_drew_clock = false;  // or another small part, since the last sleep
 EXT_RAM_BSS_ATTR Settings g_settings;
@@ -159,14 +164,16 @@ void StatusText(char* text, std::size_t size) {
   std::snprintf(
       text, size,
       "fw=%s power=%s battery_mv=%d battery_pct=%d wifi=%s rssi=%d contact_s=%lld time=%lld chip_ahead_s=%s up_s=%lld "
-      "polls=%d failures=%d joins=%d connects=%d full=%lu partial=%lu wakes=%d full_ms=%d partial_ms=%d clock_ms=%d tick_awake_ms=%d "
-      "join_ms=%d connect_ms=%d answer_ms=%d panel_c=%d heap=%u heap_low=%u heap_block=%u psram=%u reset=%lu",
+      "asleep_ms=%lld radio_ms=%lld polls=%d failures=%d joins=%d connects=%d full=%lu partial=%lu wakes=%d "
+      "full_ms=%d partial_ms=%d fast_ms=%d clock_ms=%d tick_awake_ms=%d join_ms=%d connect_ms=%d answer_ms=%d panel_c=%d "
+      "heap=%u heap_low=%u heap_block=%u psram=%u reset=%lu",
       esp_app_get_description()->version, g_power.external ? "usb" : "battery", g_power.battery_mv, g_power.percent,
       network.connected ? "on" : "off", network.rssi, contact < 0 ? -1LL : (NowMs() - contact) / 1000LL,
-      UnixMs() / 1000LL, chip, NowMs() / 1000LL, g_polls, network.failures, network.joins, network.connects,
+      UnixMs() / 1000LL, chip, NowMs() / 1000LL, static_cast<long long>(AsleepMs()),
+      static_cast<long long>(network.radio_ms), g_polls, network.failures, network.joins, network.connects,
       static_cast<unsigned long>(g_dashboard->full_refreshes()),
       static_cast<unsigned long>(g_dashboard->partial_refreshes()), g_wakes, g_times.full_ms, g_times.partial_ms,
-      g_times.clock_ms, g_times.awake_ms, network.join_ms, network.connect_ms, network.answer_ms, PanelCelsius(),
+      g_times.fast_ms, g_times.clock_ms, g_times.awake_ms, network.join_ms, network.connect_ms, network.answer_ms, PanelCelsius(),
       static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
       static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
       static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
@@ -195,34 +202,74 @@ void SendRequest(const Step& step) {
   if (g_power.battery_mv > 0) {
     std::snprintf(battery, sizeof(battery), "mv=%d;pct=%d;", g_power.battery_mv, g_power.percent);
   }
-  std::snprintf(request.report, sizeof(request.report), "fw=%s;%spower=%s;up=%lld;wakes=%d;polls=%d;full=%lu;partial=%lu",
+  std::snprintf(request.report, sizeof(request.report),
+                "fw=%s;%spower=%s;up=%lld;asleep=%lld;radio=%lld;wakes=%d;polls=%d;full=%lu;partial=%lu",
                 esp_app_get_description()->version, battery, g_power.external ? "usb" : "battery", NowMs() / 1000LL,
-                g_wakes, g_polls, static_cast<unsigned long>(g_dashboard->full_refreshes()),
+                AsleepMs() / 1000LL, ReadNetworkStatus().radio_ms / 1000LL, g_wakes, g_polls,
+                static_cast<unsigned long>(g_dashboard->full_refreshes()),
                 static_cast<unsigned long>(g_dashboard->partial_refreshes()));
   NetworkSend(request);
 }
 
+// The chip has nothing to do for most of a refresh, so on battery it sleeps meanwhile.
+void WaitForPanel(std::int64_t until_ms) {
+  if (g_power.external || g_recording || NetworkBusy()) {
+    vTaskDelay(1);
+  } else {
+    LightSleep(until_ms);
+  }
+}
+
 void Draw(const Step& step) {
   const std::int64_t start = NowMs();
-  const bool ok = step.full ? PanelFull(g_dashboard->canvas())
-                            : PanelPartial(g_dashboard->shown(), g_dashboard->canvas(), step.area);
+  const bool ok = step.full   ? PanelFull(g_dashboard->canvas())
+                  : step.fast ? PanelFast(g_dashboard->shown(), g_dashboard->canvas())
+                              : PanelPartial(g_dashboard->shown(), g_dashboard->canvas(), step.area);
   const std::int64_t end = NowMs();
-  g_drew_clock = !step.full && step.area.height < kPanelHeight;
-  (step.full ? g_times.full_ms : g_drew_clock ? g_times.clock_ms : g_times.partial_ms) = static_cast<int>(end - start);
+  g_drew_clock = !step.full && !step.fast && step.area.height < kPanelHeight;
+  (step.full      ? g_times.full_ms
+   : step.fast    ? g_times.fast_ms
+   : g_drew_clock ? g_times.clock_ms
+                  : g_times.partial_ms) = static_cast<int>(end - start);
   g_dashboard->OnDrawn(ok, end);
+}
+
+void PullUpUsb(bool on) {
+  usb_serial_jtag_pull_override_vals_t pulls{};
+  pulls.dp_pu = on;
+  usb_serial_jtag_ll_phy_enable_pull_override(&pulls);
 }
 
 void SamplePower(std::int64_t* next_ms) {
   g_power = ReadPower();
-  if (g_pretend_battery.load()) g_power.external = false;
+  if (const std::int64_t until = g_unplugged_until.load(); until > NowMs()) {
+    g_power.external = false;
+  } else if (until > 0) {
+    g_unplugged_until.store(0);
+    PullUpUsb(true);
+    usb_serial_jtag_ll_phy_disable_pull_override();
+    usb_serial_jtag_ll_phy_enable_pad(true);
+  }
   g_dashboard->OnPower(g_power.external, g_power.battery_mv, NowMs());
   NetworkSetExternal(g_power.external);
   *next_ms = NowMs() + (g_power.external ? kPowerEveryMs : kPowerEveryOnBatteryMs);
 }
 
+// On while holding the button longer will do something, and off as soon as it has.
+void ShowHold() {
+  const bool counts = g_dashboard->HoldCounts();
+  if (counts != g_hold_shown && !g_recording) SetLed(counts);
+  g_hold_shown = counts;
+}
+
 void Take(const Event& event) {
   if (event.kind == Event::Kind::kButton) {
     g_dashboard->OnButton(event.button, event.down, event.at_ms);
+    ShowHold();
+    if (event.down) {
+      PanelWarm();  // whatever the press means, the screen is likely to change
+      g_warm_until = NowMs() + kPanelWarmMs;
+    }
     return;
   }
   if (event.answer.unix_seconds > 0) SetUnixTime(event.answer.unix_seconds);
@@ -232,6 +279,7 @@ void Take(const Event& event) {
 // The panel already says so. USB power keeps the device running whatever the latch does; then a press
 // starts it again.
 [[noreturn]] void PowerOff() {
+  PanelRest();
   CutPower();
   while (!ButtonDown(Button::kUp) && !ButtonDown(Button::kDown) && !ButtonDown(Button::kOk)) {
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -256,8 +304,14 @@ bool Prepare(bool configured) {
   serial.status = StatusText;
   serial.press = [](Button button, bool down) { OnButtonEdge(button, down, NowMs()); };
   serial.screen = [] { return g_dashboard->shown(); };
-  serial.battery = [](bool on) { g_pretend_battery.store(on); };
-  return SerialStart(serial) && BoardInit(OnButtonEdge) && PanelInit();
+  serial.unplug = [](int seconds) {
+    g_unplugged_until.store(NowMs() + seconds * 1000LL);
+    PullUpUsb(false);  // so that the computer sees it go
+    usb_serial_jtag_ll_phy_enable_pad(false);
+  };
+  // Without this memory for what they hold, light sleep leaves the processors powered.
+  if (esp_sleep_cpu_retention_init() != ESP_OK) ESP_LOGE(kTag, "sleep will use more power");
+  return SerialStart(serial) && BoardInit(OnButtonEdge) && PanelInit(WaitForPanel);
 }
 
 [[noreturn]] void RunDashboard() {
@@ -276,13 +330,27 @@ bool Prepare(bool configured) {
   if (configured && !NetworkStart(g_settings, OnAnswer)) ESP_LOGE(kTag, "the network could not start");
 
   for (;;) {
+    // In this order, a button that was let go before `now` can't count as held: its release is among the
+    // events, or still on its way, which `reported` tells.
+    const std::int64_t now = NowMs();
+    const bool reported = ButtonsReported();
     static Event event;
     while (xQueueReceive(g_events, &event, 0) == pdTRUE) Take(event);
+    if (!reported && g_dashboard->HoldCounts()) {
+      vTaskDelay(1);
+      continue;
+    }
     if (NowMs() >= next_power) SamplePower(&next_power);
-    const Step step = g_dashboard->Next({NowMs(), UnixMs()});
+    const Step step = g_dashboard->Next({now, UnixMs()});
+    ShowHold();
     switch (step.kind) {
       case Step::Kind::kWait: {
         std::int64_t until = std::min(step.until_ms, next_power);
+        if (g_warm_until > NowMs()) {
+          until = std::min(until, g_warm_until);
+        } else {
+          PanelRest();
+        }
         if (!g_power.external && !NetworkBusy() && uxQueueMessagesWaiting(g_events) == 0) {
           if (woke > 0 && g_drew_clock) g_times.awake_ms = static_cast<int>(NowMs() - woke);
           g_drew_clock = false;
@@ -309,15 +377,20 @@ bool Prepare(bool configured) {
         break;
       case Step::Kind::kRecord:
         SetLed(true);  // at once; the panel takes a moment
-        if (!VoiceStart(g_voice)) ESP_LOGE(kTag, "recording could not start");
+        g_recording = VoiceStart(g_voice);
+        if (!g_recording) ESP_LOGE(kTag, "recording could not start");
         break;
       case Step::Kind::kStopRecording:
         g_voice_bytes = VoiceStop();
+        g_recording = false;
         SetLed(false);
         g_dashboard->OnRecorded(g_voice_bytes > 0, NowMs());
         break;
       case Step::Kind::kKeyferry:
         ChooseKeyferry();
+        [[fallthrough]];
+      case Step::Kind::kRestart:
+        PanelRest();
         RestartBoard();
       case Step::Kind::kPowerOff:
         PowerOff();
@@ -328,6 +401,11 @@ bool Prepare(bool configured) {
 // --- Keyferry ------------------------------------------------------------------------------------
 
 constexpr std::int64_t kLeaveHoldMs = 1500;
+#if defined(KEYFERRY_NOTE4_TEST)
+constexpr std::int64_t kUnusedMs = 60000;
+#else
+constexpr std::int64_t kUnusedMs = 30 * 60000;  // without a controller, before the dashboard returns
+#endif
 constexpr std::int64_t kStatusEveryMs = 5000;  // the panel is slow, and the text changes often
 constexpr int kPartialsBeforeFull = 20;
 
@@ -337,11 +415,17 @@ std::atomic<std::int64_t> g_ok_since{-1};
 
 // Leaving works even when the panel does not: the watch task never waits for a refresh.
 [[noreturn]] void LeaveTask(void*) {
+  std::int64_t used = NowMs();
   for (bool leaving = false;;) {
+    if (g_hooks.in_use(g_hooks.context)) used = NowMs();
     const std::int64_t since = g_ok_since.load();
-    if (!leaving && since >= 0 && NowMs() - since >= kLeaveHoldMs) {
-      leaving = g_hooks.begin_leave(g_hooks.context);
-      if (!leaving) g_ok_since.store(-1);  // busy: hold again
+    const bool asked = since >= 0 && NowMs() - since >= kLeaveHoldMs;
+    if (!leaving && (asked || NowMs() - used >= kUnusedMs)) {
+      leaving = g_hooks.begin_leave(g_hooks.context, !asked);
+      if (!leaving) {  // busy: hold again
+        g_ok_since.store(-1);
+        used = NowMs();
+      }
     }
     if (leaving && g_hooks.neutral_confirmed(g_hooks.context)) {
       g_boot_choice = {};
@@ -353,7 +437,7 @@ std::atomic<std::int64_t> g_ok_since{-1};
 }
 
 [[noreturn]] void KeyferryScreenTask(void*) {
-  const bool panel = g_pictures != nullptr && PanelInit();
+  const bool panel = g_pictures != nullptr && PanelInit([](std::int64_t) { vTaskDelay(1); });
   int partials = kPartialsBeforeFull;  // what the panel shows is not known yet
   for (;;) {
     if (panel) {
@@ -393,7 +477,7 @@ void StartKeyferryScreen(const KeyferryHooks& hooks) {
   if (!BoardInit(handler) || xTaskCreate(LeaveTask, "leave", 3072, nullptr, 4, nullptr) != pdPASS) {
     // Without a way back the bridge must not stay: stop its input, and restart into the dashboard.
     ESP_LOGE(kTag, "the buttons could not start");
-    hooks.begin_leave(hooks.context);
+    hooks.begin_leave(hooks.context, false);
     g_boot_choice = {};
     while (!hooks.neutral_confirmed(hooks.context)) vTaskDelay(pdMS_TO_TICKS(20) + 1);
     RestartBoard();

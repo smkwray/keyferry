@@ -21,6 +21,7 @@ bool ClockChipAhead(int* seconds);  // of the time the device goes by; false whe
 using ButtonHandler = void (*)(Button button, bool down, std::int64_t at_ms);
 bool BoardInit(ButtonHandler handler);
 bool ButtonDown(Button button);
+bool ButtonsReported();  // the handler has been told everything the buttons did so far
 
 struct Power {
   bool external = true;
@@ -39,6 +40,7 @@ i2c_master_bus_handle_t I2cBus();
 // Light sleep until `until_ms`, a button, or a change of the charger. Only on battery: it drops USB.
 // Returns soon while a button is down, the LED blinks or a computer is attached.
 void LightSleep(std::int64_t until_ms);
+std::int64_t AsleepMs();  // in total since start
 
 // Releases the battery latch once no button is down. Returns only while USB powers the board.
 void CutPower();

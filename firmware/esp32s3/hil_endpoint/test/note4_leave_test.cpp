@@ -31,6 +31,17 @@ void LeavingWaitsForFreshKeyboardAndMouseNeutral() {
   ReleaseUntilConfirmed(runtime);
 }
 
+void AnUnusedBridgeLeavesByItselfAndAUsedOneStays() {
+  HilRuntime runtime;
+  HoldWithLiveSession(runtime);
+  assert(!runtime.BeginHandheldLeave(true));
+  assert(!runtime.Revoked());
+  assert(runtime.BeginHandheldLeave());
+
+  HilRuntime never_connected;
+  assert(never_connected.BeginHandheldLeave(true));
+}
+
 void UnpluggedWithEveryKeyUpCanLeave() {
   HilRuntime never_connected;
   assert(!never_connected.HandheldNeutralConfirmed());
@@ -65,7 +76,8 @@ void UnpluggedWithAKeyDownNeedsAConnectionToLeave() {
 
 int main() {
   LeavingWaitsForFreshKeyboardAndMouseNeutral();
+  AnUnusedBridgeLeavesByItselfAndAUsedOneStays();
   UnpluggedWithEveryKeyUpCanLeave();
   UnpluggedWithAKeyDownNeedsAConnectionToLeave();
-  std::puts("note4_leave_test: 3 cases passed");
+  std::puts("note4_leave_test: 4 cases passed");
 }

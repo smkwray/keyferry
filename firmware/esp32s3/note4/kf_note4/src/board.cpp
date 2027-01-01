@@ -42,7 +42,8 @@ constexpr std::int64_t kSetChipEveryMs = 3600000;
 
 ButtonHandler g_handler = nullptr;
 TaskHandle_t g_button_task = nullptr;
-std::atomic<bool> g_buttons_busy{false};
+std::atomic<std::uint32_t> g_edges{0};           // of the buttons, counted as they happen
+std::atomic<std::uint32_t> g_edges_reported{0};  // of those, how many have gone to the handler
 adc_oneshot_unit_handle_t g_adc = nullptr;
 adc_cali_handle_t g_adc_scale = nullptr;
 i2c_master_bus_handle_t g_i2c = nullptr;
@@ -51,6 +52,7 @@ esp_timer_handle_t g_led_timer = nullptr;
 std::atomic<int> g_led_steps{0};
 std::int64_t g_external_seen = 0;
 std::int64_t g_chip_set = -1;  // when the clock chip last took the time
+std::int64_t g_asleep_us = 0;
 
 // Before anything else runs: the button that switched the device on is soon released.
 __attribute__((constructor)) void HoldPowerLatch() {
@@ -63,6 +65,7 @@ __attribute__((constructor)) void HoldPowerLatch() {
 // --- Buttons -------------------------------------------------------------------------------------
 
 void IRAM_ATTR OnButtonEdge(void*) {
+  g_edges.fetch_add(1);
   BaseType_t woken = pdFALSE;
   vTaskNotifyGiveFromISR(g_button_task, &woken);
   portYIELD_FROM_ISR(woken);
@@ -80,6 +83,7 @@ void ButtonTask(void*) {
     states[i] = {down, down, 0};
   }
   for (;;) {
+    const std::uint32_t edges = g_edges.load();
     bool steady = true;
     for (int i = 0; i < kButtonCount; ++i) {
       auto& state = states[i];
@@ -101,9 +105,8 @@ void ButtonTask(void*) {
       vTaskDelay(pdMS_TO_TICKS(5) + 1);
       continue;
     }
-    g_buttons_busy.store(false);
+    g_edges_reported.store(edges);
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    g_buttons_busy.store(true);
   }
 }
 
@@ -276,6 +279,8 @@ bool BoardInit(ButtonHandler handler) {
   return true;
 }
 
+bool ButtonsReported() { return g_edges.load() == g_edges_reported.load(); }
+
 bool ButtonDown(Button button) { return gpio_get_level(kButtonPins[static_cast<int>(button)]) == 0; }
 
 Power ReadPower() {
@@ -322,7 +327,7 @@ i2c_master_bus_handle_t I2cBus() { return g_i2c; }
 void LightSleep(std::int64_t until_ms) {
   const std::int64_t length = until_ms - NowMs();
   const bool pressed = ButtonDown(Button::kUp) || ButtonDown(Button::kDown) || ButtonDown(Button::kOk);
-  if (length < 20 || pressed || g_buttons_busy.load() || g_led_steps.load() > 0 || usb_serial_jtag_is_connected()) {
+  if (length < 20 || pressed || !ButtonsReported() || g_led_steps.load() > 0 || usb_serial_jtag_is_connected()) {
     vTaskDelay(pdMS_TO_TICKS(std::clamp<std::int64_t>(length, 1, 20)));
     return;
   }
@@ -332,14 +337,19 @@ void LightSleep(std::int64_t until_ms) {
   }
   esp_sleep_enable_gpio_wakeup();
   esp_sleep_enable_timer_wakeup(static_cast<std::uint64_t>(length) * 1000);
+  const std::int64_t start = esp_timer_get_time();
   esp_light_sleep_start();
+  g_asleep_us += esp_timer_get_time() - start;
   for (const gpio_num_t pin : {kCharging, kFull}) {
     gpio_wakeup_disable(pin);
     gpio_set_intr_type(pin, GPIO_INTR_DISABLE);
   }
   ListenToButtons(true);
-  xTaskNotifyGive(g_button_task);  // the edge that woke the chip was not seen
+  g_edges.fetch_add(1);  // the one that woke the chip was not seen
+  xTaskNotifyGive(g_button_task);
 }
+
+std::int64_t AsleepMs() { return g_asleep_us / 1000; }
 
 void CutPower() {
   while (ButtonDown(Button::kUp) || ButtonDown(Button::kDown) || ButtonDown(Button::kOk)) vTaskDelay(pdMS_TO_TICKS(20));

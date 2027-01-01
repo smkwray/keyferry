@@ -131,7 +131,7 @@ void Handle(const char* line) {
   if (std::strncmp(line, "setup ", 6) == 0) {
     Setup(line + 6);
   } else if (std::strcmp(line, "status") == 0) {
-    static char text[512];
+    static char text[640];
     std::strcpy(text, "status ");
     g_hooks.status(text + 7, sizeof(text) - 7);
     Answer(text);
@@ -152,9 +152,10 @@ void Handle(const char* line) {
     Press(line + 6);
   } else if (std::strcmp(line, "screen") == 0) {
     SendScreen();
-  } else if (std::strncmp(line, "battery ", 8) == 0 && g_hooks.battery != nullptr) {
-    g_hooks.battery(line[8] == '1');
+  } else if (std::strncmp(line, "unplug ", 7) == 0 && g_hooks.unplug != nullptr) {
     Answer("ok");
+    usb_serial_jtag_wait_tx_done(kWriteTicks);
+    g_hooks.unplug(std::atoi(line + 7));
 #endif
   } else {
     Answer("error unknown command");

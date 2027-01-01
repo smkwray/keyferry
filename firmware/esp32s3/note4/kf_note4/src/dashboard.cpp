@@ -7,10 +7,9 @@
 namespace keyferry::note4 {
 namespace {
 
-constexpr std::int64_t kTapMs = 500;          // shorter is a tap; recording starts here
-constexpr std::int64_t kHoldMs = 900;
-constexpr std::int64_t kReleaseMs = 50;       // a release shows up this much later, at most: it is debounced first
-constexpr std::int64_t kSettleMs = 600;       // the picture must have been readable this long
+constexpr std::int64_t kHoldMs = 500;         // shorter is a tap
+constexpr std::int64_t kRecordMs = 400;       // the same where a hold records: speech should not wait
+constexpr std::int64_t kHandsOnMs = 10000;    // after a press, speed matters more than a perfect picture
 constexpr std::int64_t kBusyAfterMs = 400;    // quick answers skip the busy patch
 constexpr std::int64_t kFailedMs = 4000;
 constexpr std::int64_t kNoteMs = 4000;
@@ -26,8 +25,9 @@ constexpr std::int64_t kPressRetryMs = 5000;
 constexpr std::int64_t kOldNewsMs = 60000;    // on battery, a press refreshes a deck older than this
 constexpr int kLowBatteryMv = 3450;
 constexpr int kLowReadings = 2;
-constexpr int kHomePartials = 8;
+constexpr int kMaxFasts = 1;                  // they leave traces, which go once nobody is pressing buttons
 constexpr int kMaxPartials = 20;
+constexpr int kMaxHandsOn = 40;               // even then
 
 }  // namespace
 
@@ -52,11 +52,22 @@ bool Dashboard::PressPending() const {
   return std::any_of(presses_, presses_ + kButtonCount, [](const Press& press) { return press.down && !press.used; });
 }
 
-// A decision counts only for a picture that was on the panel, and still is. A patch may cover it only to
-// say that this very screen's own request failed: then the same button tries again.
-bool Dashboard::SawScreenBefore(std::int64_t press_ms) const {
-  return !dirty_ && press_ms >= settled_at_ + kSettleMs && (!covered_ || (failure_shown_ && frame_ == failed_frame_));
+// When the button will have been held long enough.
+std::int64_t Dashboard::HoldAt(Button button) const {
+  const bool records = BindingFor(button, true).choice == Choice::kRecord;
+  return presses_[static_cast<int>(button)].at + (records ? kRecordMs : kHoldMs);
 }
+
+// The press began on the picture that is on the panel, not on the one before. What a hold does has to have
+// been there to read.
+bool Dashboard::SawPicture(const Press& press) const { return !dirty_ && press.at >= settled_at_; }
+
+bool Dashboard::HoldCounts() const {
+  return std::any_of(presses_, presses_ + kButtonCount,
+                     [this](const Press& press) { return press.down && !press.used && SawPicture(press); });
+}
+
+bool Dashboard::HandsOn(std::int64_t now) const { return now - last_press_ < kHandsOnMs; }
 
 void Dashboard::OnButton(Button button, bool down, std::int64_t at_ms) {
   Press& press = presses_[static_cast<int>(button)];
@@ -73,35 +84,34 @@ void Dashboard::OnButton(Button button, bool down, std::int64_t at_ms) {
     }
     const bool old_news = !external_ && deck_.loaded() && at_ms - last_contact_ > kOldNewsMs;
     if ((failures_ > 0 || old_news) && at_ms - last_poll_ >= kPressRetryMs) next_poll_ = std::min(next_poll_, at_ms);
+    if (!press.used && BindingFor(button, true).choice == Choice::kNothing) {  // nothing to wait for
+      press.used = true;
+      Do(BindingFor(button, false), at_ms, at_ms);
+    }
     return;
   }
   press.down = false;
   if (press.used) return;
   press.used = true;
-  const std::int64_t length = at_ms - press.at;
-  if (length >= kHoldMs) {
-    // Held long enough, but a refresh kept the caller from asking in time.
-    if (BindingFor(button, true).choice != Choice::kRecord) Hold(button, at_ms);
-    return;
+  const bool records = BindingFor(button, true).choice == Choice::kRecord;
+  if (at_ms - press.at < (records ? kRecordMs : kHoldMs)) {
+    Do(BindingFor(button, false), press.at, at_ms);
+  } else if (!records) {
+    Hold(button, at_ms);  // a refresh kept the caller from asking in time
   }
-  if (length >= kTapMs) return;
-  if (at_ms <= drawn_at_) {  // made during the refresh that just finished
-    if (tap_kept_) return;
-    tap_kept_ = true;
-  }
-  Do(BindingFor(button, false), press.at, at_ms);
 }
 
+// A patch may cover the picture only to say that this very screen's own request failed: then the same
+// button tries again.
 void Dashboard::Hold(Button button, std::int64_t now) {
   Press& press = presses_[static_cast<int>(button)];
   press.used = true;
-  if (SawScreenBefore(press.at)) Do(BindingFor(button, true), press.at, now);
+  if (!SawPicture(press)) return;
+  if (!covered_ || (failure_shown_ && frame_ == failed_frame_)) Do(BindingFor(button, true), press.at, now);
 }
 
 void Dashboard::Do(Binding binding, std::int64_t press_ms, std::int64_t now) {
   if (recording_) return;
-  const bool navigates = binding.choice == Choice::kShowFrame || binding.choice == Choice::kFetch;
-  if (!navigates && !SawScreenBefore(press_ms)) return;
   switch (binding.choice) {
     case Choice::kNothing:
       break;
@@ -144,6 +154,9 @@ void Dashboard::Do(Binding binding, std::int64_t press_ms, std::int64_t now) {
       break;
     case Choice::kPowerOff:
       Show(Screen::kOff);
+      break;
+    case Choice::kRestart:
+      restart_step_ = true;
       break;
   }
 }
@@ -267,6 +280,7 @@ void Dashboard::TakeDeck(bool answer, std::int64_t now) {
   post_frame_ = -1;
   failed_frame_ = -1;
   if (!first && incoming_.alert() != deck_.alert()) blink_step_ = true;
+  const bool commanded = !first && incoming_.command_number() != deck_.command_number();
   deck_ = incoming_;
   if (kept >= 0) {
     frame_ = kept;
@@ -282,6 +296,7 @@ void Dashboard::TakeDeck(bool answer, std::int64_t now) {
   } else {
     Show(Screen::kDeck);
   }
+  if (commanded) Do(Binding{deck_.command(), 0}, now, now);
 }
 
 void Dashboard::OnRecorded(bool usable, std::int64_t now_ms) {
@@ -302,11 +317,8 @@ bool Dashboard::ClockShown() const { return screen_ == Screen::kDeck && deck_.sh
 void Dashboard::Advance(const Time& time) {
   const std::int64_t now = time.ms;
   for (int i = 0; i < kButtonCount; ++i) {
-    const Press& press = presses_[i];
-    if (!press.down || press.used) continue;
     const auto button = static_cast<Button>(i);
-    const bool records = BindingFor(button, true).choice == Choice::kRecord;
-    if (now - press.at >= (records ? kTapMs : kHoldMs) + kReleaseMs) Hold(button, now);
+    if (presses_[i].down && !presses_[i].used && now >= HoldAt(button)) Hold(button, now);
   }
   if (recording_ && !record_step_ && !stop_step_) {
     const bool released = std::none_of(presses_, presses_ + kButtonCount, [](const Press& press) { return press.down; });
@@ -413,25 +425,24 @@ bool Dashboard::SameOutside(const Rect& area) const {
   return true;
 }
 
-Step Dashboard::DrawStep() {
-  drawing_clock_only_ = false;
-  drawing_full_ = true;
+Step Dashboard::DrawStep(std::int64_t now) {
   Step step;
   step.kind = Step::Kind::kDraw;
   step.area = kWholePanel;
-  const bool came_home = screen_ == Screen::kDeck && frame_ == deck_.home() && frame_ != drawn_frame_;
   const bool last = screen_ == Screen::kOff || screen_ == Screen::kLowBattery;
-  step.full = need_full_ || full_due_ || last;
-  if (step.full) return step;
-  if (ClockShown() && SameOutside(deck_.clock_area())) {
+  drawing_clock_only_ = ClockShown() && SameOutside(deck_.clock_area());
+  drawing_fast_ = HandsOn(now);
+  step.full = need_full_ || full_due_ || last ||
+              (drawing_fast_ ? partials_ >= kMaxHandsOn
+                             : fasts_ > kMaxFasts || (partials_ >= kMaxPartials && !drawing_clock_only_));
+  step.fast = drawing_fast_ = drawing_fast_ && !step.full;
+  drawing_full_ = step.full;
+  if (step.full) drawing_clock_only_ = false;
+  if (step.full || step.fast) return step;
+  if (drawing_clock_only_) {
     step.area = deck_.clock_area();
-    drawing_clock_only_ = true;
-    drawing_full_ = false;
     return step;
   }
-  step.full = partials_ >= kMaxPartials || (came_home && partials_ >= kHomePartials);
-  if (step.full) return step;
-  drawing_full_ = false;
   Patch patch;
   if (PatchNow(&patch) && SameOutside(deck_.area(patch))) {
     step.area = deck_.area(patch);
@@ -442,8 +453,6 @@ Step Dashboard::DrawStep() {
 }
 
 void Dashboard::OnDrawn(bool ok, std::int64_t now_ms) {
-  drawn_at_ = now_ms;
-  tap_kept_ = false;
   if (screen_ == Screen::kOff || screen_ == Screen::kLowBattery) off_drawn_ = true;  // even if it failed
   if (!ok) {
     need_full_ = true;
@@ -452,7 +461,6 @@ void Dashboard::OnDrawn(bool ok, std::int64_t now_ms) {
   }
   dirty_ = false;
   std::memcpy(shown_, canvas_, sizeof(shown_));
-  drawn_frame_ = screen_ == Screen::kDeck ? frame_ : -1;
   Patch patch;
   const bool patched = PatchNow(&patch);
   patch_area_ = patched ? deck_.area(patch) : Rect{};
@@ -462,13 +470,15 @@ void Dashboard::OnDrawn(bool ok, std::int64_t now_ms) {
     need_full_ = false;
     full_due_ = false;
     partials_ = 0;
+    fasts_ = 0;
     last_full_ = now_ms;
     ++full_refreshes_;
   } else {
     ++partial_refreshes_;
     if (!drawing_clock_only_) ++partials_;
+    if (drawing_fast_) ++fasts_;
   }
-  if (!drawing_clock_only_) settled_at_ = now_ms;
+  if (!drawing_clock_only_ || arriving_) settled_at_ = now_ms;  // a tick leaves the same screen to read
   if (arriving_) {
     arriving_ = false;
     arrived_ = now_ms;
@@ -487,8 +497,7 @@ std::int64_t Dashboard::WakeAt(const Time& time) const {
     if (applies) at = std::min(at, when);
   };
   for (int i = 0; i < kButtonCount; ++i) {
-    const bool records = BindingFor(static_cast<Button>(i), true).choice == Choice::kRecord;
-    consider(presses_[i].down && !presses_[i].used, presses_[i].at + (records ? kTapMs : kHoldMs) + kReleaseMs);
+    consider(presses_[i].down && !presses_[i].used, HoldAt(static_cast<Button>(i)));
   }
   consider(recording_, record_from_ + kRecordMaxMs);
   consider(dirty_ && screen_ != Screen::kNothing, draw_retry_at_);
@@ -519,6 +528,11 @@ Step Dashboard::Next(const Time& time) {
   if (keyferry_step_ && !leaving) {
     keyferry_step_ = false;
     step.kind = Step::Kind::kKeyferry;
+    return step;
+  }
+  if (restart_step_ && !leaving) {
+    restart_step_ = false;
+    step.kind = Step::Kind::kRestart;
     return step;
   }
   if (record_step_) {
@@ -558,7 +572,7 @@ Step Dashboard::Next(const Time& time) {
       if (arriving_) arrived_ = time.ms;
       arriving_ = false;
     } else {
-      return DrawStep();
+      return DrawStep(time.ms);
     }
   }
   step.until_ms = WakeAt(time);

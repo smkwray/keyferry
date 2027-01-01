@@ -14,6 +14,8 @@ buttons to match.
 - HTTPS only, TLS 1.2, `ECDHE-ECDSA-CHACHA20-POLY1305` with a P-256 certificate. The device trusts exactly one
   certificate, installed over USB, and checks the certificate name. There is no other trust store
   and no plaintext mode.
+- On battery every poll is a new connection. A host that issues TLS session tickets lets the device resume
+  its last session, which spares it most of the handshake.
 - Every request carries `Authorization: Bearer <token>`. The host stores only a hash of the token
   and can revoke it. The device opens connections and never listens.
 - Every `200` and `304` carries `X-Time: <unix seconds>`. The device sets its clock from it.
@@ -38,9 +40,10 @@ repeats a token after the user has done something else.
 
 Every request also carries a device report, which the host logs to measure battery life:
 
-`X-Device: fw=1.0.0;mv=3912;pct=71;power=usb;rssi=-58;up=86400;wakes=1440;polls=288;full=24;partial=1500`
+`X-Device: fw=1.0.0;mv=3912;pct=71;power=usb;rssi=-58;up=86400;asleep=85900;radio=190;wakes=1440;polls=288;full=24;partial=1500`
 
-`power` is `usb` or `battery`; `up` is seconds since start; the last four are counters since start.
+`power` is `usb` or `battery`; `up` is seconds since start, and `asleep` and `radio` are how many of them the
+device slept and had its radio on; the last four are counters since start.
 Unknown values are omitted.
 
 ## Deck layout
@@ -63,7 +66,9 @@ Unknown values are omitted.
 | 32 | 4 | alert number: when it differs from the previous deck's, blink the LED three times |
 | 36 | 4 | offset of the clock block, or 0 |
 | 40 | 48 | POSIX time zone, NUL padded |
-| 88 | 8 | reserved, 0 |
+| 88 | 4 | command number: when it differs from the previous deck's, do the command once |
+| 92 | 1 | command: 0 nothing, 5 restart into Keyferry, 7 restart |
+| 93 | 3 | reserved, 0 |
 | 96 | 36 x frames | frame table |
 | | 16 x actions | action tokens |
 | | 16 x patches | patch table |
@@ -130,19 +135,24 @@ valid time it leaves the rectangle white.
 
 ## Device behavior
 
-- A press shorter than 500 ms is a tap, and one of 900 ms or more is a hold. While the button stays down
-  the device acts on a hold after 950 ms, which leaves time to notice a release just before 900. Recording
-  starts after 550 ms instead, and ends on release.
-- A hold counts only if it began at least 600 ms after the displayed picture finished changing, so a
-  decision always refers to a screen the user could see. The same goes for a tap that does anything but
-  show a frame or fetch. One tap made during a refresh is kept.
-- Nothing is decided on a frame that a patch covers, other than *stale*. When a POST fails, the device
+- A press shorter than 500 ms is a tap, and a longer one is a hold, which acts while the button is still
+  down. Where a hold records, that starts after 400 ms and ends on release. A button without a hold on the
+  frame acts as soon as it goes down. The LED is on while holding on will do something, and goes off when it
+  has.
+- A hold counts only if it began after the displayed picture finished changing, so a decision always refers
+  to a screen the user could see. Taps count at any time, also one after the other while the panel is still busy. Put
+  only things on a tap that need no reading first.
+- No hold decides anything on a frame that a patch covers, other than *stale*. When a POST fails, the device
   returns to the frame it was sent from and shows *failed* there. The buttons stay live under that one
   patch, so the same press tries again, unless a new deck has arrived since the decision.
 - When a new deck arrives, the device stays on the frame with the same key and redraws only if its
   picture changed. If that key is gone it goes home. Answers to a POST show the start frame,
   and so does the first deck after power-up.
 - Idle time counts from the last press or from the arrival of the frame, whichever is later.
+- After a press, screens change with a fast refresh that leaves slight traces. A full refresh clears them with
+  the first change after ten seconds without a press.
+- A command in the first deck after power-up is taken as done. In Keyferry, the device comes back to the
+  dashboard after half an hour without a controller.
 - On external power the radio stays on. On battery the device sleeps between minutes, redraws only
   the clock, and turns the radio on for a poll or a decision. Failed polls back off to once an hour
   (once a minute on external power); a press retries sooner. On battery, a press also starts a poll

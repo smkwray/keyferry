@@ -74,6 +74,8 @@ struct DeckSpec {
   int poll_battery = 300;
   std::uint32_t stale = 1200;
   std::uint32_t alert = 0;
+  std::uint32_t command_number = 0;
+  Choice command = Choice::kNothing;
   bool clock_24 = false;
   std::string zone = "UTC0";
 };
@@ -153,8 +155,8 @@ Bytes Encode(const DeckSpec& spec) {
   Bytes zone(spec.zone.begin(), spec.zone.end());
   zone.resize(48);
   out.insert(out.end(), zone.begin(), zone.end());
-  put(out, 0, 4);
-  put(out, 0, 4);
+  put(out, spec.command_number, 4);
+  put(out, static_cast<std::size_t>(spec.command), 4);
   CHECK(out.size() == 96);
   out.insert(out.end(), table.begin(), table.end());
   CHECK(out.size() == tables);
@@ -282,7 +284,9 @@ void TestDeckRejects() {
   CHECK(!with(4, total - 1, 4) && !with(4, total + 1, 4));
   CHECK(!with(16, 0, 1) && !with(16, 97, 1) && !with(16, 4, 1));
   CHECK(!with(17, 161, 1) && !with(18, 9, 1) && !with(19, 1, 1));
-  CHECK(!with(20, 3, 1) && !with(21, 3, 1) && !with(26, 1, 2) && !with(88, 1, 1) && !with(95, 1, 1));
+  CHECK(!with(20, 3, 1) && !with(21, 3, 1) && !with(26, 1, 2));
+  CHECK(with(88, 1, 4) && with(92, 5, 1) && with(92, 7, 1));  // commands: Keyferry and restart, nothing else
+  CHECK(!with(92, 2, 1) && !with(92, 6, 1) && !with(92, 8, 1) && !with(93, 1, 1) && !with(95, 1, 1));
   CHECK(!with(36, tables - 1, 4) && !with(36, total - 10, 4) && !with(36, 0xFFFFFFFF, 4));
   CHECK(!with(36, 0, 4));                                      // a frame wants the clock
   CHECK(!with(40, ' ', 1));                                    // zone with a space
@@ -498,6 +502,7 @@ constexpr auto kWait = Step::Kind::kWait;
 constexpr auto kRequest = Step::Kind::kRequest;
 constexpr std::int64_t kFullMs = 1500;
 constexpr std::int64_t kPartialMs = 500;
+constexpr std::int64_t kFastMs = 300;
 
 // Plays the device around the state machine: performs its steps, with refreshes that take time.
 struct Bench {
@@ -512,7 +517,8 @@ struct Bench {
       const Step step = Ask();
       if (step.kind != Step::Kind::kDraw) return step;
       draws.push_back(step);
-      now += step.full ? kFullMs : kPartialMs;
+      CHECK(!step.full || !step.fast);
+      now += step.full ? kFullMs : step.fast ? kFastMs : kPartialMs;
       dashboard->OnDrawn(true, now);
       for (const Edge& edge : during_draw) dashboard->OnButton(edge.button, edge.down, edge.at);
       during_draw.clear();
@@ -626,7 +632,7 @@ void TestNavigation() {
   const Bytes deck = Encode(Sample());
   Bench bench = OnItem(deck);
   CHECK(!bench.draws.back().full && bench.draws.back().area.width == kPanelWidth);
-  // Two taps during one refresh: the first counts, on the new screen.
+  // Taps made while the panel is busy all count, one after the other.
   bench.Tap(Button::kDown);
   const std::int64_t t = bench.now;
   bench.during_draw = {{Button::kUp, true, t + 50},
@@ -634,24 +640,37 @@ void TestNavigation() {
                        {Button::kUp, true, t + 200},
                        {Button::kUp, false, t + 300}};
   bench.Run();
-  CHECK(bench.Shows(0xF1));
-  // Between a tap and a hold, and two buttons at once: nothing.
+  CHECK(bench.Shows(0xF0));
+  // Two buttons at once mean nothing.
   const std::size_t draws = bench.draws.size();
   bench.Quietly(1000);
-  bench.Down(Button::kDown);
-  bench.Quietly(700);
-  bench.Up(Button::kDown);
   bench.Down(Button::kDown);
   bench.now += 10;
   bench.Down(Button::kUp);
   bench.now += 60;
   bench.Up(Button::kDown);
   bench.Up(Button::kUp);
-  const std::int64_t pressed = bench.now - 60;
   bench.Quietly(1000);
-  CHECK(bench.Shows(0xF1) && bench.draws.size() == draws);
-  // Idle: home 60 s after the last press.
-  bench.Quietly(pressed + 59999 - bench.now);
+  CHECK(bench.Shows(0xF0) && bench.draws.size() == draws);
+  // A button that can't be held for anything acts at once, and otherwise when it is let go.
+  const auto presses = [&](Button button) {
+    bench.Down(button);
+    const bool pending = bench.dashboard->HoldCounts();
+    bench.now += 80;
+    bench.Run();
+    return pending;
+  };
+  CHECK(presses(Button::kDown) && bench.Shows(0xF0));
+  bench.Up(Button::kDown);
+  bench.Run();
+  CHECK(bench.Shows(0xF1) && bench.draws.back().fast);
+  CHECK(!presses(Button::kDown) && bench.Shows(0xF2));
+  bench.now += 2000;
+  bench.Up(Button::kDown);
+  CHECK(!presses(Button::kUp) && bench.Shows(0xF1));
+  bench.Up(Button::kUp);
+  // Idle: home 60 s after the frame came.
+  bench.Quietly(59999);
   CHECK(bench.Shows(0xF1));
   bench.Quietly(1);
   CHECK(bench.Shows(0xF0));
@@ -660,30 +679,45 @@ void TestNavigation() {
 void TestHolds() {
   const Bytes deck = Encode(Sample());
   Bench bench = Started(deck);
+  // Begun while the picture was still changing, it may have meant the one before.
   bench.Tap(Button::kDown);
-  bench.Run();
-  // Begun less than 600 ms after the picture changed.
-  bench.now += 599;
-  bench.Down(Button::kOk);
-  CHECK(bench.Quietly(2000).kind == kWait);
+  bench.during_draw = {{Button::kOk, true, bench.now + 50}};
+  CHECK(bench.Run().kind == kWait && !bench.dashboard->HoldCounts());
+  CHECK(bench.Quietly(5000).kind == kWait);
   bench.Up(Button::kOk);
-  // Released in time, but the release shows up only after its debounce.
-  bench.Quietly(1000);
-  bench.Down(Button::kOk);
-  bench.Quietly(905);
-  bench.dashboard->OnButton(Button::kOk, false, bench.now - 20);
   CHECK(bench.Quietly(1000).kind == kWait);
-  // Later it acts at 900 ms, still held.
+  // Released just in time.
+  bench.Down(Button::kOk);
+  bench.Quietly(499);
+  bench.Up(Button::kOk);
+  CHECK(bench.Quietly(1000).kind == kWait);
+  // The same when a change of frame touches only the place of the clock.
+  DeckSpec alike = Sample();
+  for (FrameSpec& frame : alike.frames) frame.clock = true;
+  alike.frames[1].fill = alike.frames[0].fill;
+  const Bytes twins = Encode(alike);
+  Bench close = Started(twins);
+  close.unix_base = 1800000000000LL;
+  close.Quietly(1000);
+  close.Tap(Button::kDown);
+  close.unix_base += 60000;  // a tick falls together with it, so there is something to draw
+  close.during_draw = {{Button::kOk, true, close.now + 50}};
+  const std::size_t before = close.draws.size();
+  CHECK(close.Run().kind == kWait && close.draws.size() == before + 1);
+  CHECK(!close.dashboard->HoldCounts() && close.Quietly(5000).kind == kWait);
+  // Otherwise it acts while still held, and says so.
   const std::int64_t down = bench.now;
   bench.Down(Button::kOk);
+  CHECK(bench.dashboard->HoldCounts());
   Step step = bench.Quietly(2000);
-  CHECK(step.kind == kRequest && step.request == RequestKind::kAct && bench.now == down + 950);
+  CHECK(step.kind == kRequest && step.request == RequestKind::kAct && bench.now == down + 500);
+  CHECK(!bench.dashboard->HoldCounts());
   CHECK(bench.dashboard->token()[0] == 0xA0);
-  // The busy patch comes only when the answer takes a while, and redraws only its rectangle.
+  // The busy patch comes only when the answer takes a while.
   const std::size_t draws = bench.draws.size();
   CHECK(bench.For(399).kind == kWait && bench.draws.size() == draws);
   CHECK(bench.For(1).kind == kWait && bench.draws.size() == draws + 1);
-  CHECK(bench.draws.back().area.width == 240 && bench.Patched() == 0x11);
+  CHECK(bench.draws.back().fast && bench.Patched() == 0x11);
   bench.Up(Button::kOk);
   // The answer shows its start frame.
   DeckSpec next = Sample();
@@ -693,10 +727,7 @@ void TestHolds() {
   bench.Answer(Reply::kDeck, &answer);
   bench.Run();
   CHECK(bench.Shows(0xF2) && bench.Patched() == 0xF2);
-  // A tap that decides follows the same rule.
-  bench.Tap(Button::kOk);
-  CHECK(bench.Run().kind == kWait);
-  bench.Quietly(1000);
+  // A tap does what it does at any time.
   bench.Tap(Button::kOk);
   step = bench.Run();
   CHECK(step.kind == kRequest && step.request == RequestKind::kAct && bench.dashboard->token()[0] == 0xA1);
@@ -769,7 +800,8 @@ void TestPostRepeats() {
   // Nor while the busy patch has taken the place of the failed one.
   DeckSpec fetching = Sample();
   fetching.frames[1].tap[2] = {Choice::kFetch, 0};
-  bench = Acting(Encode(fetching));
+  const Bytes fetched = Encode(fetching);
+  bench = Acting(fetched);
   bench.now += 100;
   bench.Tap(Button::kOk);
   CHECK(bench.For(1000).kind == kWait && bench.Patched() == 0x11);
@@ -786,7 +818,6 @@ void TestPostRepeats() {
   CHECK(bench.For(1000).kind == kWait);
 
   // The answer to the decision also answers a fetch asked for meanwhile.
-  const Bytes fetched = Encode(fetching);
   bench = Acting(fetched);
   bench.now += 100;
   bench.Tap(Button::kOk);
@@ -840,7 +871,7 @@ void TestVoice() {
   Bench bench = OnItem(deck, 2);
   std::int64_t down = bench.now;
   bench.Down(Button::kOk);
-  CHECK(bench.Quietly(2000).kind == Step::Kind::kRecord && bench.now == down + 550);
+  CHECK(bench.Quietly(2000).kind == Step::Kind::kRecord && bench.now == down + 400);
   CHECK(bench.Quietly(3000).kind == kWait && bench.Patched() == 0x44);
   bench.Up(Button::kOk);
   CHECK(bench.Run().kind == Step::Kind::kStopRecording);
@@ -888,7 +919,7 @@ void TestDecksArriving() {
   CHECK(bench.For(20000).kind == kRequest);
   bench.Down(Button::kOk);
   bench.Answer(Reply::kDeck, &third);
-  CHECK(bench.For(949).kind == kWait && bench.draws.size() == draws);
+  CHECK(bench.For(499).kind == kWait && bench.draws.size() == draws);
   // The hold acts on what was shown; then the deck is used, with its alert and its home.
   Step step = bench.For(1);
   CHECK(step.kind == kRequest && step.request == RequestKind::kAct && bench.dashboard->token()[0] == 0xA0);
@@ -922,12 +953,12 @@ void TestClock() {
   bench.Quietly(to_tick() - 400);
   const std::size_t draws = bench.draws.size();
   bench.Down(Button::kUp);
-  CHECK(bench.Quietly(949).kind == kWait && bench.draws.size() == draws);
+  CHECK(bench.Quietly(499).kind == kWait && bench.draws.size() == draws);
   CHECK(bench.Quietly(1).kind == Step::Kind::kKeyferry);
   bench.Up(Button::kUp);
   bench.Quietly(to_tick());  // the tick is drawn
   bench.Down(Button::kUp);
-  CHECK(bench.Quietly(950).kind == Step::Kind::kKeyferry);
+  CHECK(bench.Quietly(500).kind == Step::Kind::kKeyferry);
 }
 
 void TestRefreshPolicy() {
@@ -936,20 +967,21 @@ void TestRefreshPolicy() {
   const auto tap = [&](Button button) {
     bench.Tap(button);
     bench.Quietly(100);
-    return bench.draws.back().full;
+    return bench.draws.back();
   };
-  for (int i = 0; i < 4; ++i) {
-    CHECK(!tap(Button::kDown));
-    CHECK(!tap(Button::kUp));  // home after 1, 3, 5 and 7 partial refreshes
-  }
-  CHECK(!tap(Button::kDown));
-  CHECK(tap(Button::kUp) && bench.Shows(0xF0));  // after 9
-  CHECK(!tap(Button::kDown));
-  for (int i = 1; i < 20; ++i) CHECK(!tap(i % 2 == 1 ? Button::kDown : Button::kUp));
-  CHECK(tap(Button::kUp));  // never more than 20 in a row
+  // Fast while someone presses buttons, without a full refresh for a long time.
+  for (int i = 0; i < 40; ++i) CHECK(tap(i % 2 == 0 ? Button::kDown : Button::kUp).fast);
+  CHECK(tap(Button::kDown).full);
+  CHECK(tap(Button::kUp).fast && tap(Button::kDown).fast && bench.Shows(0xF1));
+  // The next change after that cleans up; one fast refresh alone is not worth it.
+  bench.Quietly(61000);
+  CHECK(bench.Shows(0xF0) && bench.draws.back().full);
+  CHECK(tap(Button::kDown).fast);
+  bench.Quietly(61000);
+  CHECK(bench.Shows(0xF0) && !bench.draws.back().full && !bench.draws.back().fast);
 
   // A failed refresh is tried again later, in full.
-  bench.Tap(Button::kUp);
+  bench.Tap(Button::kDown);
   CHECK(bench.Ask().kind == Step::Kind::kDraw);
   bench.dashboard->OnDrawn(false, bench.now);
   const std::size_t draws = bench.draws.size();
@@ -957,6 +989,29 @@ void TestRefreshPolicy() {
   CHECK(bench.draws.size() == draws);
   bench.Quietly(1);
   CHECK(bench.draws.size() == draws + 1 && bench.draws.back().full);
+}
+
+void TestCommands() {
+  DeckSpec spec = Sample();
+  const auto answer = [&](Bench& bench, std::uint32_t number, Choice command) {
+    spec.id = static_cast<std::uint8_t>(spec.id + 1);
+    spec.command_number = number;
+    spec.command = command;
+    static std::vector<Bytes> kept;  // the machine reads from them
+    kept.push_back(Encode(spec));
+    CHECK(bench.For(20000).kind == kRequest);
+    bench.Answer(Reply::kDeck, &kept.back());
+    return bench.Run().kind;
+  };
+  // The deck after a start may still carry the command that led to it.
+  spec.command_number = 7;
+  spec.command = Choice::kRestart;
+  const Bytes first = Encode(spec);
+  Bench bench = Started(first);
+  CHECK(answer(bench, 7, Choice::kRestart) == kWait);
+  CHECK(answer(bench, 8, Choice::kRestart) == Step::Kind::kRestart && bench.Run().kind == kWait);
+  CHECK(answer(bench, 9, Choice::kKeyferry) == Step::Kind::kKeyferry);
+  CHECK(answer(bench, 0, Choice::kNothing) == kWait);
 }
 
 void TestPollingAndStale() {
@@ -1142,6 +1197,7 @@ int main(int argc, char** argv) {
   TestDecksArriving();
   TestClock();
   TestRefreshPolicy();
+  TestCommands();
   TestPollingAndStale();
   TestPower();
   TestRandomUse();

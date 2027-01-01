@@ -2546,9 +2546,15 @@ void HandheldStatusText(void* context, char* text, const std::size_t size) {
   text[used < size ? used : size - 1] = '\0';
 }
 
+#if defined(KEYFERRY_BOARD_NOTE4)
+bool HandheldBeginLeave(void* context, bool only_unused) {
+  return static_cast<const StatusTaskContext*>(context)->runtime->BeginHandheldLeave(only_unused);
+}
+#else
 bool HandheldBeginLeave(void* context) {
   return static_cast<const StatusTaskContext*>(context)->runtime->BeginHandheldLeave();
 }
+#endif
 
 bool HandheldNeutralConfirmed(void* context) {
   return static_cast<const StatusTaskContext*>(context)->runtime->HandheldNeutralConfirmed();
@@ -3311,6 +3317,10 @@ extern "C" void app_main() {
   handheld_hooks.begin_leave = HandheldBeginLeave;
   handheld_hooks.neutral_confirmed = HandheldNeutralConfirmed;
 #if defined(KEYFERRY_BOARD_NOTE4)
+  handheld_hooks.in_use = [](void* context) {
+    const auto* const transport = static_cast<const StatusTaskContext*>(context)->transport;
+    return transport != nullptr && transport->active_path() != keyferry::transport::Path::kNone;
+  };
   keyferry::note4::StartKeyferryScreen(handheld_hooks);
 #else
   keyferry::handheld::StartKeyferryShell(handheld_hooks);

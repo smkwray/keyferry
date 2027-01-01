@@ -136,6 +136,11 @@ bool BindingsValid(const std::uint8_t* pairs, bool hold, int frames, int actions
   return true;
 }
 
+bool CommandValid(std::uint8_t kind) {
+  const auto choice = static_cast<Choice>(kind);
+  return choice == Choice::kNothing || choice == Choice::kKeyferry || choice == Choice::kRestart;
+}
+
 bool DeckValid(const std::uint8_t* data, std::size_t size) {
   if (data == nullptr || size < kHeaderBytes || size > kMaxDeckBytes || std::memcmp(data, "NKD1", 4) != 0 ||
       U32(data + 4) != size) {
@@ -145,8 +150,8 @@ bool DeckValid(const std::uint8_t* data, std::size_t size) {
   const int actions = data[17];
   const int patches = data[18];
   if (frames < 1 || frames > kMaxFrames || actions > kMaxActions || patches > kMaxPatches || data[19] != 0 ||
-      data[20] >= frames || data[21] >= frames || !Zero(data + 26, 2) || !Zero(data + 88, 8) ||
-      !ZoneValid(data + 40)) {
+      data[20] >= frames || data[21] >= frames || !Zero(data + 26, 2) || !Zero(data + 93, 3) ||
+      !CommandValid(data[92]) || !ZoneValid(data + 40)) {
     return false;
   }
   const std::size_t tables = kHeaderBytes + frames * kFrameBytes + actions * kTokenBytes + patches * kPatchBytes;
@@ -205,6 +210,7 @@ int Deck::poll_seconds(bool external_power) const {
 }
 std::uint32_t Deck::stale_seconds() const { return U32(data_ + 28); }
 std::uint32_t Deck::alert() const { return U32(data_ + 32); }
+std::uint32_t Deck::command_number() const { return U32(data_ + 88); }
 
 const std::uint8_t* Deck::frame(int index) const { return data_ + kHeaderBytes + index * kFrameBytes; }
 

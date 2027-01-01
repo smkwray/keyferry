@@ -47,6 +47,7 @@ struct NetworkStatus {
   int joins;
   int connects;
   int failures;
+  std::int64_t radio_ms;  // on, in total since start
 };
 NetworkStatus ReadNetworkStatus();
 

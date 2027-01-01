@@ -326,8 +326,13 @@
 #if defined(KEYFERRY_BOARD_HANDHELD) || defined(KEYFERRY_BOARD_NOTE4) || defined(KEYFERRY_BOARD_EINK)
   // End the session, close admission, cancel work and request fresh keyboard
   // and mouse neutral reports. The board supervisor owns the ensuing restart.
-  bool BeginHandheldLeave() {
+  // With `only_unused`, nothing happens while a controller is connected.
+  bool BeginHandheldLeave(bool only_unused = false) {
     if (!Lock()) {
+      return false;
+    }
+    if (only_unused && authenticated_epoch_ != 0) {
+      Unlock();
       return false;
     }
     const bool maintenance_busy =
