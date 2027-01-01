@@ -1416,6 +1416,25 @@ void TestAlarmWaits() {
     CHECK(!bench.ringing && bench.Shows(0xF2) && bench.rings.size() == (at == 31000 ? 1u : 0u));
   }
 
+  // An answer that brings an alarm that is due is shown after it, also when a poll ends the ringing.
+  const Bytes none = Encode(Sample());
+  for (const bool pressed : {true, false}) {
+    bench = Timed(none);
+    bench.Tap(Button::kDown);
+    bench.Quietly(28000 - bench.now);
+    bench.Down(Button::kOk);
+    CHECK(bench.Quietly(1000).request == RequestKind::kAct);
+    bench.Up(Button::kOk);
+    bench.now = 30000;
+    bench.Answer(Reply::kDeck, &answered);
+    bench.Run();
+    CHECK(bench.ringing && bench.Shows(0xF1));
+    if (pressed) bench.Tap(Button::kUp);
+    else Polled(bench, without);
+    bench.Run();
+    CHECK(!bench.ringing && bench.Shows(0xF2));
+  }
+
   // For a recording, and then for no longer.
   bench = Timed(deck);
   bench.Tap(Button::kDown);

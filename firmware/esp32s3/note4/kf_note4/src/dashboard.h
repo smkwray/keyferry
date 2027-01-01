@@ -191,6 +191,8 @@ class Dashboard {
   std::int64_t ring_until_ = 0;
   std::int64_t deaf_until_ = 0;  // a press from before is meant for an alarm that has just ended
   std::uint32_t ring_alarm_ = 0;  // when it was due
+  bool unseen_ = false;           // the alarm came before this frame was drawn
+  std::uint32_t unseen_key_ = 0;
 
   bool blink_step_ = false;
   bool keyferry_step_ = false;

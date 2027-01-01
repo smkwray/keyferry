@@ -299,11 +299,14 @@ void Dashboard::ApplyReply(std::int64_t now) {
 
 void Dashboard::TakeDeck(bool answer, std::int64_t now) {
   const bool first = !deck_.loaded();
+  if (ringing_) {
+    const int same = first || answer ? -1 : incoming_.Find(deck_.key(frame_));
+    if (same < 0 || incoming_.alarm(same) != ring_alarm_) StopRinging(now);
+  }
   const int kept = first || answer ? -1 : incoming_.Find(deck_.key(frame_));
   post_frame_ = -1;
   failed_frame_ = -1;
   if (!first && incoming_.alert() != deck_.alert()) blink_step_ = true;
-  if (ringing_ && (kept < 0 || incoming_.alarm(kept) != ring_alarm_)) StopRinging(now);
   const bool commanded = !first && incoming_.command_number() != deck_.command_number();
   SortAlarms();
   deck_ = incoming_;
@@ -386,6 +389,8 @@ void Dashboard::RingAlarm(std::int64_t now) {
   const int frame = FirstAlarm();
   to_ring_[frame] = false;
   rung_->last[rung_->count++ % std::size(rung_->last)] = {deck_.key(frame), deck_.alarm(frame)};
+  unseen_ = arriving_;
+  unseen_key_ = deck_.key(frame_);
   Go(frame, now);
   Ring(now, kRingMs);
 }
@@ -403,6 +408,11 @@ void Dashboard::StopRinging(std::int64_t now) {
   deaf_until_ = now + kRungMs;
   arrived_ = now;  // the idle time starts here
   dirty_ = true;
+  if (unseen_) {
+    const int frame = deck_.Find(unseen_key_);
+    Go(frame < 0 ? deck_.home() : frame, now);
+  }
+  unseen_ = false;
 }
 
 // --- Time ----------------------------------------------------------------------------------------

@@ -196,7 +196,8 @@ the host's time.
 - A press that may still become a hold, and a recording, go first. A refresh that has begun does too; a full one
   takes about two seconds.
 - While it rings, the device goes on polling. A deck without that alarm, or with another time for it, ends it. Any
-  other answer to a POST is shown, and a restart or Keyferry command carried out, once it is silent.
+  other answer to a POST is shown, and a restart or Keyferry command carried out, once it is silent. So is a frame
+  that the alarm kept from being drawn.
 - No patch covers the frame while it rings, and its idle time starts afterwards.
 - The device needs the time and the deck. After a restart it has no alarms until it has reached the host. Nothing
   rings in Keyferry or while the device is off.
