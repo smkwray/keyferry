@@ -1,0 +1,419 @@
+// Ties the dashboard logic to the device, and switches between the dashboard and Keyferry. The two
+// never run together: changing over records the choice in RTC memory and restarts.
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <new>
+
+#include "board.h"
+#include "dashboard.h"
+#include "esp_app_desc.h"
+#include "esp_attr.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_rom_sys.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "hal/usb_serial_jtag_ll.h"
+#include "keyferry/note4.h"
+#include "network.h"
+#include "nvs_flash.h"
+#include "panel.h"
+#include "rom/rtc.h"
+#include "screens.h"
+#include "setup.h"
+#include "voice.h"
+
+namespace keyferry::note4 {
+namespace {
+
+constexpr char kTag[] = "note4";
+
+#if defined(KEYFERRY_NOTE4_BRIDGE)
+constexpr bool kHasKeyferry = true;
+#else
+constexpr bool kHasKeyferry = false;
+#endif
+
+// --- Dashboard or Keyferry -----------------------------------------------------------------------
+
+// RTC memory keeps these through a restart; after power-up they are garbage, which the checks reject.
+struct BootChoice {
+  std::uint32_t magic;
+  std::uint32_t check;   // ties the choice to this image
+  std::uint32_t starts;  // of Keyferry, without a stable minute in between
+};
+RTC_NOINIT_ATTR BootChoice g_boot_choice;
+RTC_NOINIT_ATTR std::uint32_t g_reset_cause;  // of a restart that was followed by a full one
+constexpr std::uint32_t kKeyferryMagic = 0x4B464E34;
+constexpr std::uint32_t kMaxStarts = 3;
+constexpr std::int64_t kStableMs = 60000;
+
+std::uint32_t ImageTag() {
+  std::uint32_t tag = 0;
+  std::memcpy(&tag, esp_app_get_description()->app_elf_sha256, sizeof(tag));
+  return tag;
+}
+
+void ChooseKeyferry() { g_boot_choice = {kKeyferryMagic, ~ImageTag(), 0}; }
+
+bool KeyferryChosen() {
+  BootChoice& choice = g_boot_choice;
+  if (!kHasKeyferry || choice.magic != kKeyferryMagic || choice.check != ~ImageTag() || choice.starts >= kMaxStarts) {
+    choice = {};
+    return false;
+  }
+  ++choice.starts;  // restarts inside Keyferry, its own or a crash, come back to it
+  return true;
+}
+
+// A restart of only the CPU leaves the peripherals as they were; make it a full one.
+void CompleteReset() {
+  const auto cause = static_cast<std::uint32_t>(esp_rom_get_reset_reason(0));
+  switch (cause) {
+    case RESET_REASON_CPU0_SW:
+    case RESET_REASON_CPU0_MWDT0:
+    case RESET_REASON_CPU0_MWDT1:
+    case RESET_REASON_CPU0_RTC_WDT:
+      g_reset_cause = cause;
+      esp_rom_software_reset_system();
+      break;
+    case RESET_REASON_CORE_SW:
+      break;  // keep the cause recorded just before
+    default:
+      g_reset_cause = cause;
+      break;
+  }
+}
+
+// --- Dashboard -----------------------------------------------------------------------------------
+
+struct Event {
+  enum class Kind : std::uint8_t { kButton, kAnswer } kind;
+  Button button;
+  bool down;
+  std::int64_t at_ms;
+  NetworkAnswer answer;
+};
+
+constexpr std::int64_t kPowerEveryMs = 2000;
+constexpr std::int64_t kPowerEveryOnBatteryMs = 300000;  // and after every sleep
+constexpr std::int64_t kClockChipEveryMs = 600000;
+
+QueueHandle_t g_events = nullptr;
+Dashboard* g_dashboard = nullptr;
+std::uint8_t* g_decks[2] = {};
+std::uint8_t* g_voice = nullptr;
+std::size_t g_voice_bytes = 0;
+char g_press[17] = "";
+Power g_power;
+std::atomic<bool> g_pretend_battery{false};  // only ever set by test builds
+int g_polls = 0;
+int g_wakes = 0;
+struct {
+  int full_ms, partial_ms, clock_ms, awake_ms;
+} g_times;
+bool g_drew_clock = false;  // or another small part, since the last sleep
+EXT_RAM_BSS_ATTR Settings g_settings;
+
+void OnButtonEdge(Button button, bool down, std::int64_t at_ms) {
+  Event event{};
+  event.kind = Event::Kind::kButton;
+  event.button = button;
+  event.down = down;
+  event.at_ms = at_ms;
+  xQueueSend(g_events, &event, portMAX_DELAY);
+}
+
+void OnAnswer(const NetworkAnswer& answer) {
+  Event event{};
+  event.kind = Event::Kind::kAnswer;
+  event.answer = answer;
+  xQueueSend(g_events, &event, portMAX_DELAY);
+}
+
+void LocalTime(std::int64_t unix_seconds, const char* zone, int* hour, int* minute) {
+  static char current[49] = "";
+  if (std::strncmp(current, zone, sizeof(current) - 1) != 0) {
+    std::snprintf(current, sizeof(current), "%s", zone);
+    setenv("TZ", current, 1);
+    tzset();
+  }
+  const auto seconds = static_cast<std::time_t>(unix_seconds);
+  std::tm local{};
+  localtime_r(&seconds, &local);
+  *hour = local.tm_hour;
+  *minute = local.tm_min;
+}
+
+void StatusText(char* text, std::size_t size) {
+  const NetworkStatus network = ReadNetworkStatus();
+  const std::int64_t contact = g_dashboard->last_contact_ms();
+  std::snprintf(
+      text, size,
+      "fw=%s power=%s battery_mv=%d battery_pct=%d wifi=%s rssi=%d contact_s=%lld time=%lld up_s=%lld polls=%d failures=%d "
+      "joins=%d connects=%d full=%lu partial=%lu wakes=%d full_ms=%d partial_ms=%d clock_ms=%d tick_awake_ms=%d "
+      "join_ms=%d connect_ms=%d answer_ms=%d panel_c=%d heap=%u heap_low=%u heap_block=%u psram=%u reset=%lu",
+      esp_app_get_description()->version, g_power.external ? "usb" : "battery", g_power.battery_mv, g_power.percent,
+      network.connected ? "on" : "off", network.rssi, contact < 0 ? -1LL : (NowMs() - contact) / 1000LL,
+      UnixMs() / 1000LL, NowMs() / 1000LL, g_polls, network.failures, network.joins, network.connects,
+      static_cast<unsigned long>(g_dashboard->full_refreshes()),
+      static_cast<unsigned long>(g_dashboard->partial_refreshes()), g_wakes, g_times.full_ms, g_times.partial_ms,
+      g_times.clock_ms, g_times.awake_ms, network.join_ms, network.connect_ms, network.answer_ms, PanelCelsius(),
+      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+      static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
+      static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)), static_cast<unsigned long>(g_reset_cause));
+}
+
+void SendRequest(const Step& step) {
+  const Deck& deck = g_dashboard->deck();
+  NetworkRequest request;
+  request.kind = step.request;
+  request.answer = deck.loaded() && deck.data() == g_decks[0] ? g_decks[1] : g_decks[0];
+  if (step.request == RequestKind::kPoll) {
+    ++g_polls;
+    if (deck.loaded()) deck.IdHex(request.deck_id);
+  } else {
+    if (!step.repeat) {
+      std::snprintf(g_press, sizeof(g_press), "%08lx%08lx", static_cast<unsigned long>(esp_random()),
+                    static_cast<unsigned long>(esp_random()));
+    }
+    std::memcpy(request.press, g_press, sizeof(request.press));
+    std::memcpy(request.token, g_dashboard->token(), sizeof(request.token));
+    request.voice = g_voice;
+    request.voice_bytes = g_voice_bytes;
+  }
+  char battery[32] = "";
+  if (g_power.battery_mv > 0) {
+    std::snprintf(battery, sizeof(battery), "mv=%d;pct=%d;", g_power.battery_mv, g_power.percent);
+  }
+  std::snprintf(request.report, sizeof(request.report), "fw=%s;%spower=%s;up=%lld;wakes=%d;polls=%d;full=%lu;partial=%lu",
+                esp_app_get_description()->version, battery, g_power.external ? "usb" : "battery", NowMs() / 1000LL,
+                g_wakes, g_polls, static_cast<unsigned long>(g_dashboard->full_refreshes()),
+                static_cast<unsigned long>(g_dashboard->partial_refreshes()));
+  NetworkSend(request);
+}
+
+void Draw(const Step& step) {
+  const std::int64_t start = NowMs();
+  const bool ok = step.full ? PanelFull(g_dashboard->canvas())
+                            : PanelPartial(g_dashboard->shown(), g_dashboard->canvas(), step.area);
+  const std::int64_t end = NowMs();
+  g_drew_clock = !step.full && step.area.height < kPanelHeight;
+  (step.full ? g_times.full_ms : g_drew_clock ? g_times.clock_ms : g_times.partial_ms) = static_cast<int>(end - start);
+  g_dashboard->OnDrawn(ok, end);
+}
+
+void SamplePower(std::int64_t* next_ms) {
+  g_power = ReadPower();
+  if (g_pretend_battery.load()) g_power.external = false;
+  g_dashboard->OnPower(g_power.external, g_power.battery_mv, NowMs());
+  NetworkSetExternal(g_power.external);
+  *next_ms = NowMs() + (g_power.external ? kPowerEveryMs : kPowerEveryOnBatteryMs);
+}
+
+void Take(const Event& event) {
+  if (event.kind == Event::Kind::kButton) {
+    g_dashboard->OnButton(event.button, event.down, event.at_ms);
+    return;
+  }
+  if (event.answer.unix_seconds > 0) SetUnixTime(event.answer.unix_seconds);
+  g_dashboard->OnReply(event.answer.reply, event.answer.deck, NowMs());
+}
+
+// The panel already says so. USB power keeps the device running whatever the latch does; then a press
+// starts it again.
+[[noreturn]] void PowerOff() {
+  CutPower();
+  while (!ButtonDown(Button::kUp) && !ButtonDown(Button::kDown) && !ButtonDown(Button::kOk)) {
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  RestartBoard();
+}
+
+bool Prepare(bool configured) {
+  const auto allocate = [](std::size_t size) {
+    return static_cast<std::uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  };
+  void* const room = allocate(sizeof(Dashboard));
+  g_decks[0] = allocate(kMaxDeckBytes);
+  g_decks[1] = allocate(kMaxDeckBytes);
+  g_voice = allocate(kMaxVoiceBytes);
+  g_events = xQueueCreate(32, sizeof(Event));
+  if (room == nullptr || g_decks[0] == nullptr || g_decks[1] == nullptr || g_voice == nullptr || g_events == nullptr) {
+    return false;
+  }
+  g_dashboard = new (room) Dashboard(LocalTime, configured, kHasKeyferry);
+  SerialHooks serial;
+  serial.status = StatusText;
+  serial.press = [](Button button, bool down) { OnButtonEdge(button, down, NowMs()); };
+  serial.screen = [] { return g_dashboard->shown(); };
+  serial.battery = [](bool on) { g_pretend_battery.store(on); };
+  return SerialStart(serial) && BoardInit(OnButtonEdge) && PanelInit();
+}
+
+[[noreturn]] void RunDashboard() {
+  // Keyferry may have left the USB pins to the other controller; that choice survives a restart.
+  usb_serial_jtag_ll_phy_enable_external(false);
+  vTaskPrioritySet(nullptr, 6);  // above the network: a screen change must not wait for cryptography
+  const bool configured = LoadSettings(&g_settings);
+  if (!Prepare(configured)) {
+    ESP_LOGE(kTag, "the dashboard could not start");
+    for (;;) vTaskDelay(portMAX_DELAY);  // USB keeps working, so it can be flashed again
+  }
+  ReadClockChip();
+  std::int64_t next_power = 0;
+  std::int64_t next_clock_chip = NowMs() + kClockChipEveryMs;
+  std::int64_t woke = 0;
+  SamplePower(&next_power);
+  if (configured && !NetworkStart(g_settings, OnAnswer)) ESP_LOGE(kTag, "the network could not start");
+
+  for (;;) {
+    static Event event;
+    while (xQueueReceive(g_events, &event, 0) == pdTRUE) Take(event);
+    if (NowMs() >= next_power) SamplePower(&next_power);
+    const Step step = g_dashboard->Next({NowMs(), UnixMs()});
+    switch (step.kind) {
+      case Step::Kind::kWait: {
+        std::int64_t until = std::min(step.until_ms, next_power);
+        if (!g_power.external && !NetworkBusy() && uxQueueMessagesWaiting(g_events) == 0) {
+          if (NowMs() >= next_clock_chip) {
+            next_clock_chip = NowMs() + kClockChipEveryMs;
+            ReadClockChip();
+            break;
+          }
+          if (woke > 0 && g_drew_clock) g_times.awake_ms = static_cast<int>(NowMs() - woke);
+          g_drew_clock = false;
+          LightSleep(until);
+          woke = NowMs();
+          ++g_wakes;
+          next_power = 0;  // the charger may be why it woke
+          break;
+        }
+        woke = 0;
+        if (!g_power.external) until = std::min(until, NowMs() + 200);  // until the radio is off
+        const std::int64_t wait = std::max<std::int64_t>(until - NowMs(), 0);
+        if (xQueueReceive(g_events, &event, pdMS_TO_TICKS(wait) + 1) == pdTRUE) Take(event);
+        break;
+      }
+      case Step::Kind::kDraw:
+        Draw(step);
+        break;
+      case Step::Kind::kRequest:
+        SendRequest(step);
+        break;
+      case Step::Kind::kBlink:
+        BlinkLed();
+        break;
+      case Step::Kind::kRecord:
+        SetLed(true);  // at once; the panel takes a moment
+        if (!VoiceStart(g_voice)) ESP_LOGE(kTag, "recording could not start");
+        break;
+      case Step::Kind::kStopRecording:
+        g_voice_bytes = VoiceStop();
+        SetLed(false);
+        g_dashboard->OnRecorded(g_voice_bytes > 0, NowMs());
+        break;
+      case Step::Kind::kKeyferry:
+        ChooseKeyferry();
+        RestartBoard();
+      case Step::Kind::kPowerOff:
+        PowerOff();
+    }
+  }
+}
+
+// --- Keyferry ------------------------------------------------------------------------------------
+
+constexpr std::int64_t kLeaveHoldMs = 1500;
+constexpr std::int64_t kStatusEveryMs = 5000;  // the panel is slow, and the text changes often
+constexpr int kPartialsBeforeFull = 20;
+
+KeyferryHooks g_hooks;
+std::uint8_t* g_pictures = nullptr;  // what the panel shows, then the next one
+std::atomic<std::int64_t> g_ok_since{-1};
+
+// Leaving works even when the panel does not: the watch task never waits for a refresh.
+[[noreturn]] void LeaveTask(void*) {
+  for (bool leaving = false;;) {
+    const std::int64_t since = g_ok_since.load();
+    if (!leaving && since >= 0 && NowMs() - since >= kLeaveHoldMs) {
+      leaving = g_hooks.begin_leave(g_hooks.context);
+      if (!leaving) g_ok_since.store(-1);  // busy: hold again
+    }
+    if (leaving && g_hooks.neutral_confirmed(g_hooks.context)) {
+      g_boot_choice = {};
+      RestartBoard();
+    }
+    if (NowMs() >= kStableMs) g_boot_choice.starts = 0;
+    vTaskDelay(pdMS_TO_TICKS(20) + 1);
+  }
+}
+
+[[noreturn]] void KeyferryScreenTask(void*) {
+  const bool panel = g_pictures != nullptr && PanelInit();
+  int partials = kPartialsBeforeFull;  // what the panel shows is not known yet
+  for (;;) {
+    if (panel) {
+      static char text[256];
+      text[0] = '\0';
+      g_hooks.status(g_hooks.context, text, sizeof(text));
+      text[sizeof(text) - 1] = '\0';
+      std::uint8_t* const shown = g_pictures;
+      std::uint8_t* const next = g_pictures + kPictureBytes;
+      DrawKeyferryScreen(text, next);
+      if (partials >= kPartialsBeforeFull || std::memcmp(shown, next, kPictureBytes) != 0) {
+        const bool full = partials >= kPartialsBeforeFull;
+        const bool drawn = full ? PanelFull(next) : PanelPartial(shown, next, kWholePanel);
+        partials = !drawn ? kPartialsBeforeFull : full ? 0 : partials + 1;
+        std::memcpy(shown, next, kPictureBytes);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(kStatusEveryMs));
+  }
+}
+
+}  // namespace
+
+void RunDashboardUnlessKeyferry() {
+  CompleteReset();
+  const esp_err_t nvs = nvs_flash_init();  // never erases: Keyferry keeps its identity there
+  if (KeyferryChosen()) return;
+  if (nvs != ESP_OK) ESP_LOGE(kTag, "stored settings are unavailable");
+  RunDashboard();
+}
+
+void StartKeyferryScreen(const KeyferryHooks& hooks) {
+  g_hooks = hooks;
+  const ButtonHandler handler = [](Button button, bool down, std::int64_t at_ms) {
+    if (button == Button::kOk) g_ok_since.store(down ? at_ms : -1);
+  };
+  if (!BoardInit(handler) || xTaskCreate(LeaveTask, "leave", 3072, nullptr, 4, nullptr) != pdPASS) {
+    // Without a way back the bridge must not stay: stop its input, and restart into the dashboard.
+    ESP_LOGE(kTag, "the buttons could not start");
+    hooks.begin_leave(hooks.context);
+    g_boot_choice = {};
+    while (!hooks.neutral_confirmed(hooks.context)) vTaskDelay(pdMS_TO_TICKS(20) + 1);
+    RestartBoard();
+  }
+  g_pictures = static_cast<std::uint8_t*>(heap_caps_calloc(2, kPictureBytes, MALLOC_CAP_SPIRAM));
+  xTaskCreate(KeyferryScreenTask, "screen", 4096, nullptr, 2, nullptr);
+#if defined(KEYFERRY_NOTE4_TEST)
+  SerialHooks serial;
+  serial.status = [](char* text, std::size_t size) { std::snprintf(text, size, "keyferry"); };
+  serial.press = [](Button button, bool down) {
+    if (button == Button::kOk) g_ok_since.store(down ? NowMs() : -1);
+  };
+  serial.screen = [] { return static_cast<const std::uint8_t*>(g_pictures); };
+  SerialStart(serial);
+#endif
+}
+
+}  // namespace keyferry::note4

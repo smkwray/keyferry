@@ -1,0 +1,568 @@
+#include "dashboard.h"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+namespace keyferry::note4 {
+namespace {
+
+constexpr std::int64_t kTapMs = 500;          // shorter is a tap; recording starts here
+constexpr std::int64_t kHoldMs = 900;
+constexpr std::int64_t kReleaseMs = 50;       // a release shows up this much later, at most: it is debounced first
+constexpr std::int64_t kSettleMs = 600;       // the picture must have been readable this long
+constexpr std::int64_t kBusyAfterMs = 400;    // quick answers skip the busy patch
+constexpr std::int64_t kFailedMs = 4000;
+constexpr std::int64_t kNoteMs = 4000;
+constexpr std::int64_t kQuietStartMs = 6000;  // before any local screen appears after power-up
+constexpr std::int64_t kRecordMaxMs = 60000;
+constexpr std::int64_t kRepeatWindowMs = 15000;
+constexpr std::int64_t kRepeatDelayMs = 1000;
+constexpr int kMaxSends = 3;
+constexpr std::int64_t kHourMs = 3600000;
+constexpr std::int64_t kMinuteMs = 60000;
+constexpr std::int64_t kDrawRetryMs = 30000;
+constexpr std::int64_t kPressRetryMs = 5000;
+constexpr std::int64_t kOldNewsMs = 60000;    // on battery, a press refreshes a deck older than this
+constexpr int kLowBatteryMv = 3450;
+constexpr int kLowReadings = 2;
+constexpr int kHomePartials = 8;
+constexpr int kMaxPartials = 20;
+
+}  // namespace
+
+Dashboard::Dashboard(LocalClock local_clock, bool configured, bool has_keyferry)
+    : local_clock_(local_clock), configured_(configured), has_keyferry_(has_keyferry) {
+  if (!configured) Show(Screen::kNotSetUp);
+}
+
+// --- Buttons -------------------------------------------------------------------------------------
+
+Binding Dashboard::BindingFor(Button button, bool hold) const {
+  if (screen_ == Screen::kDeck) return deck_.binding(frame_, button, hold);
+  if (screen_ == Screen::kNothing || screen_ == Screen::kNoKeyferry) return {};
+  // The local screens name these at the bottom.
+  if (hold && button == Button::kUp) return Binding{Choice::kKeyferry, 0};
+  if (hold && button == Button::kDown) return Binding{Choice::kPowerOff, 0};
+  if (!hold && button == Button::kOk && configured_) return Binding{Choice::kFetch, 0};
+  return {};
+}
+
+bool Dashboard::PressPending() const {
+  return std::any_of(presses_, presses_ + kButtonCount, [](const Press& press) { return press.down && !press.used; });
+}
+
+// A decision counts only for a picture that was on the panel, and still is. A patch may cover it only to
+// say that this very screen's own request failed: then the same button tries again.
+bool Dashboard::SawScreenBefore(std::int64_t press_ms) const {
+  return !dirty_ && press_ms >= settled_at_ + kSettleMs && (!covered_ || (failure_shown_ && frame_ == failed_frame_));
+}
+
+void Dashboard::OnButton(Button button, bool down, std::int64_t at_ms) {
+  Press& press = presses_[static_cast<int>(button)];
+  if (down == press.down) return;
+  if (down) {
+    press = Press{true, false, at_ms};
+    last_press_ = at_ms;
+    may_repeat_ = false;
+    for (const Press& other : presses_) {
+      if (&other != &press && other.down) {
+        for (Press& each : presses_) each.used = true;  // two buttons at once mean nothing
+        break;
+      }
+    }
+    const bool old_news = !external_ && deck_.loaded() && at_ms - last_contact_ > kOldNewsMs;
+    if ((failures_ > 0 || old_news) && at_ms - last_poll_ >= kPressRetryMs) next_poll_ = std::min(next_poll_, at_ms);
+    return;
+  }
+  press.down = false;
+  if (press.used) return;
+  press.used = true;
+  const std::int64_t length = at_ms - press.at;
+  if (length >= kHoldMs) {
+    // Held long enough, but a refresh kept the caller from asking in time.
+    if (BindingFor(button, true).choice != Choice::kRecord) Hold(button, at_ms);
+    return;
+  }
+  if (length >= kTapMs) return;
+  if (at_ms <= drawn_at_) {  // made during the refresh that just finished
+    if (tap_kept_) return;
+    tap_kept_ = true;
+  }
+  Do(BindingFor(button, false), press.at, at_ms);
+}
+
+void Dashboard::Hold(Button button, std::int64_t now) {
+  Press& press = presses_[static_cast<int>(button)];
+  press.used = true;
+  if (SawScreenBefore(press.at)) Do(BindingFor(button, true), press.at, now);
+}
+
+void Dashboard::Do(Binding binding, std::int64_t press_ms, std::int64_t now) {
+  if (recording_) return;
+  const bool navigates = binding.choice == Choice::kShowFrame || binding.choice == Choice::kFetch;
+  if (!navigates && !SawScreenBefore(press_ms)) return;
+  switch (binding.choice) {
+    case Choice::kNothing:
+      break;
+    case Choice::kShowFrame:
+      Go(binding.argument, now);
+      break;
+    case Choice::kAct:
+      if (posting_) break;
+      std::memcpy(token_, deck_.token(binding.argument), kTokenBytes);
+      busy_from_ = now + kBusyAfterMs;
+      StartPost(RequestKind::kAct, press_ms, now);
+      break;
+    case Choice::kRecord:
+      if (posting_) break;
+      std::memcpy(token_, deck_.token(binding.argument), kTokenBytes);
+      recording_ = true;
+      record_step_ = true;
+      record_from_ = now;
+      failed_ = false;
+      dirty_ = true;
+      break;
+    case Choice::kFetch:
+      next_poll_ = now;
+      if (screen_ == Screen::kDeck) {
+        if (!Waiting()) busy_from_ = now + kBusyAfterMs;
+        user_fetch_ = true;
+      } else {
+        problem_ = Screen::kConnecting;
+        Show(problem_);
+      }
+      break;
+    case Choice::kKeyferry:
+      if (has_keyferry_) {
+        keyferry_step_ = true;
+      } else {
+        screen_after_note_ = screen_;
+        note_until_ = now + kNoteMs;
+        Show(Screen::kNoKeyferry);
+      }
+      break;
+    case Choice::kPowerOff:
+      Show(Screen::kOff);
+      break;
+  }
+}
+
+// --- Screens and requests ------------------------------------------------------------------------
+
+void Dashboard::Show(Screen screen) {
+  if (screen_ == Screen::kOff || screen_ == Screen::kLowBattery) return;  // final
+  if (screen_ == screen) return;
+  screen_ = screen;
+  dirty_ = true;
+}
+
+void Dashboard::Go(int frame, std::int64_t now) {
+  if (frame == frame_) return;
+  frame_ = frame;
+  arrived_ = now;
+  arriving_ = true;
+  dirty_ = true;
+}
+
+void Dashboard::StartPost(RequestKind kind, std::int64_t press_ms, std::int64_t now) {
+  posting_ = true;
+  post_kind_ = kind;
+  post_frame_ = frame_;
+  post_press_ = press_ms;
+  post_at_ = now;
+  post_sends_ = 0;
+  may_repeat_ = true;
+  failed_ = false;
+  dirty_ = true;
+}
+
+void Dashboard::Fail(int frame, std::int64_t now) {
+  failed_ = true;
+  failed_frame_ = frame;
+  failed_new_ = true;
+  failed_until_ = now + kFailedMs;
+  dirty_ = true;
+}
+
+// The user has done something else since, or it is too late.
+bool Dashboard::RepeatOver(std::int64_t now) const {
+  return post_sends_ > 0 && (!may_repeat_ || now >= post_press_ + kRepeatWindowMs);
+}
+
+// Back to the screen that was decided on, so that trying again means the same thing. A deck that came
+// since may have moved it or changed it: then nothing may be tried again under the patch.
+void Dashboard::GiveUpPost(std::int64_t now) {
+  posting_ = false;
+  user_fetch_ = false;  // or its busy patch would hide the failure
+  if (screen_ == Screen::kDeck && post_frame_ >= 0) Go(post_frame_, now);
+  Fail(post_frame_, now);
+  next_poll_ = now + kFailedMs;  // find out what the host made of it
+}
+
+void Dashboard::SchedulePoll(std::int64_t now) {
+  if (failures_ == 0) {
+    next_poll_ = now + (deck_.loaded() ? deck_.poll_seconds(external_) : 60) * std::int64_t{1000};
+    return;
+  }
+  const std::int64_t first = external_ ? 2000 : 15000;
+  const std::int64_t most = external_ ? kMinuteMs : kHourMs;
+  next_poll_ = now + std::min(most, first << std::min(failures_ - 1, 10));
+}
+
+void Dashboard::OnPower(bool external, int battery_mv, std::int64_t now_ms) {
+  if (external != external_) {
+    external_ = external;
+    if (external) {
+      next_poll_ = now_ms;
+    } else if (failures_ == 0 && deck_.loaded()) {
+      next_poll_ = last_poll_ + deck_.poll_seconds(false) * std::int64_t{1000};
+    }
+  }
+  // Radio bursts sag the battery, so one low reading is not enough.
+  low_readings_ = !external && battery_mv > 0 && battery_mv < kLowBatteryMv ? low_readings_ + 1 : 0;
+}
+
+void Dashboard::OnReply(Reply reply, const Deck& deck, std::int64_t now_ms) {
+  has_reply_ = true;
+  reply_ = reply;
+  if (reply == Reply::kDeck) incoming_ = deck;
+  if (reply == Reply::kDeck || reply == Reply::kUnchanged) last_contact_ = now_ms;
+}
+
+void Dashboard::ApplyReply(std::int64_t now) {
+  has_reply_ = false;
+  in_flight_ = false;
+  const bool good = reply_ == Reply::kDeck || (reply_ == Reply::kUnchanged && in_flight_kind_ == RequestKind::kPoll);
+  failures_ = good ? 0 : failures_ + 1;
+  if (in_flight_kind_ == RequestKind::kPoll) {
+    SchedulePoll(now);
+    if (!good && deck_.loaded()) {
+      if (user_fetch_) Fail(-1, now);
+    } else if (!good) {
+      problem_ = reply_ == Reply::kNoWifi    ? Screen::kNoWifi
+                 : reply_ == Reply::kRefused ? Screen::kRefused
+                                             : Screen::kNoHost;
+      if (screen_ == Screen::kNoKeyferry) screen_after_note_ = problem_;
+      else if (screen_ != Screen::kNothing) Show(problem_);
+    }
+    user_fetch_ = false;
+  } else if (good) {
+    posting_ = false;
+    user_fetch_ = false;  // a fetch asked for meanwhile has its deck too
+    SchedulePoll(now);
+  } else if (reply_ != Reply::kRefused && reply_ != Reply::kUnchanged && post_sends_ < kMaxSends &&
+             !RepeatOver(now + kRepeatDelayMs)) {
+    post_at_ = now + kRepeatDelayMs;
+    return;
+  } else {
+    GiveUpPost(now);
+  }
+  if (reply_ == Reply::kDeck) TakeDeck(in_flight_kind_ != RequestKind::kPoll, now);
+}
+
+void Dashboard::TakeDeck(bool answer, std::int64_t now) {
+  const bool first = !deck_.loaded();
+  const int kept = first || answer ? -1 : incoming_.Find(deck_.key(frame_));
+  post_frame_ = -1;
+  failed_frame_ = -1;
+  if (!first && incoming_.alert() != deck_.alert()) blink_step_ = true;
+  deck_ = incoming_;
+  if (kept >= 0) {
+    frame_ = kept;
+  } else {
+    frame_ = first || answer ? deck_.start() : deck_.home();
+    arrived_ = now;
+    arriving_ = true;
+  }
+  SchedulePoll(now);
+  dirty_ = true;
+  if (screen_ == Screen::kNoKeyferry) {
+    screen_after_note_ = Screen::kDeck;
+  } else {
+    Show(Screen::kDeck);
+  }
+}
+
+void Dashboard::OnRecorded(bool usable, std::int64_t now_ms) {
+  recording_ = false;
+  dirty_ = true;
+  if (!usable) {
+    Fail(frame_, now_ms);
+    return;
+  }
+  busy_from_ = now_ms;
+  StartPost(RequestKind::kVoice, now_ms, now_ms);
+}
+
+// --- Time ----------------------------------------------------------------------------------------
+
+bool Dashboard::ClockShown() const { return screen_ == Screen::kDeck && deck_.shows_clock(frame_); }
+
+void Dashboard::Advance(const Time& time) {
+  const std::int64_t now = time.ms;
+  for (int i = 0; i < kButtonCount; ++i) {
+    const Press& press = presses_[i];
+    if (!press.down || press.used) continue;
+    const auto button = static_cast<Button>(i);
+    const bool records = BindingFor(button, true).choice == Choice::kRecord;
+    if (now - press.at >= (records ? kTapMs : kHoldMs) + kReleaseMs) Hold(button, now);
+  }
+  if (recording_ && !record_step_ && !stop_step_) {
+    const bool released = std::none_of(presses_, presses_ + kButtonCount, [](const Press& press) { return press.down; });
+    if (released || now - record_from_ >= kRecordMaxMs) stop_step_ = true;
+  }
+  // While a press is undecided, nothing may change the screen it refers to.
+  if (!PressPending() && !recording_) AdvanceBackground(time);
+}
+
+void Dashboard::AdvanceBackground(const Time& time) {
+  const std::int64_t now = time.ms;
+  if (has_reply_) ApplyReply(now);
+  if (posting_ && !in_flight_ && RepeatOver(now)) GiveUpPost(now);
+  if (low_readings_ >= kLowReadings) Show(Screen::kLowBattery);
+  if (screen_ == Screen::kNothing && now >= kQuietStartMs) Show(problem_);
+  if (screen_ == Screen::kNoKeyferry && now >= note_until_) Show(screen_after_note_);
+  if (failed_ && now >= failed_until_) {
+    failed_ = false;
+    dirty_ = true;
+  }
+  const bool busy = Waiting() && now >= busy_from_;
+  if (busy != busy_shown_) {
+    busy_shown_ = busy;
+    dirty_ = true;
+  }
+  if (!deck_.loaded()) return;
+
+  const std::int64_t stale_after = deck_.stale_seconds() * std::int64_t{1000};
+  const bool stale = stale_after > 0 && now - last_contact_ >= stale_after;
+  if (stale != stale_) {
+    stale_ = stale;
+    dirty_ = true;
+  }
+  if (screen_ != Screen::kDeck) return;
+
+  const int idle = deck_.idle_seconds(frame_);
+  if (idle > 0 && !arriving_ && !Waiting() && now >= std::max(arrived_, last_press_) + idle * std::int64_t{1000}) {
+    Go(deck_.idle_frame(frame_), now);
+    arrived_ = now;  // a frame may name itself
+  }
+  int minute_of_day = -1;
+  if (ClockShown() && time.unix_ms > 0) {
+    int hour = 0;
+    int minute = 0;
+    local_clock_(time.unix_ms / 1000, deck_.zone(), &hour, &minute);
+    minute_of_day = hour * 60 + minute;
+  }
+  if (ClockShown() && minute_of_day != clock_) {
+    if (now - last_full_ >= kHourMs) full_due_ = true;
+    dirty_ = true;
+  }
+  clock_ = minute_of_day;
+}
+
+// --- Drawing -------------------------------------------------------------------------------------
+
+bool Dashboard::PatchNow(Patch* patch) const {
+  if (screen_ != Screen::kDeck) return false;
+  if (recording_) {
+    *patch = Patch::kListening;
+  } else if (busy_shown_) {
+    *patch = Patch::kBusy;
+  } else if (failed_) {
+    *patch = Patch::kFailed;
+  } else if (stale_ && ClockShown()) {  // it covers part of the screen with the clock
+    *patch = Patch::kStale;
+  } else {
+    return false;
+  }
+  return deck_.has(*patch);
+}
+
+void Dashboard::Compose() {
+  if (screen_ == Screen::kOff && deck_.loaded() && deck_.has(Patch::kPoweredOff)) {
+    std::memset(canvas_, 0xFF, sizeof(canvas_));
+    deck_.Draw(Patch::kPoweredOff, canvas_);
+    return;
+  }
+  if (screen_ != Screen::kDeck) {
+    DrawScreen(screen_, canvas_);
+    return;
+  }
+  deck_.DrawFrame(frame_, canvas_);
+  if (deck_.shows_clock(frame_)) deck_.DrawClock(clock_ < 0 ? -1 : clock_ / 60, clock_ % 60, canvas_);
+  Patch patch;
+  if (PatchNow(&patch)) deck_.Draw(patch, canvas_);
+}
+
+bool Dashboard::SameOutside(const Rect& area) const {
+  for (int y = 0; y < kPanelHeight; ++y) {
+    const std::uint8_t* const a = canvas_ + y * kPanelStride;
+    const std::uint8_t* const b = shown_ + y * kPanelStride;
+    if (y < area.y || y >= area.y + area.height) {
+      if (std::memcmp(a, b, kPanelStride) != 0) return false;
+      continue;
+    }
+    const int left = area.x / 8;
+    const int right = (area.x + area.width) / 8;
+    if (std::memcmp(a, b, static_cast<std::size_t>(left)) != 0 ||
+        std::memcmp(a + right, b + right, static_cast<std::size_t>(kPanelStride - right)) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Step Dashboard::DrawStep() {
+  drawing_clock_only_ = false;
+  drawing_full_ = true;
+  Step step;
+  step.kind = Step::Kind::kDraw;
+  step.area = kWholePanel;
+  const bool came_home = screen_ == Screen::kDeck && frame_ == deck_.home() && frame_ != drawn_frame_;
+  const bool last = screen_ == Screen::kOff || screen_ == Screen::kLowBattery;
+  step.full = need_full_ || full_due_ || last;
+  if (step.full) return step;
+  if (ClockShown() && SameOutside(deck_.clock_area())) {
+    step.area = deck_.clock_area();
+    drawing_clock_only_ = true;
+    drawing_full_ = false;
+    return step;
+  }
+  step.full = partials_ >= kMaxPartials || (came_home && partials_ >= kHomePartials);
+  if (step.full) return step;
+  drawing_full_ = false;
+  Patch patch;
+  if (PatchNow(&patch) && SameOutside(deck_.area(patch))) {
+    step.area = deck_.area(patch);
+  } else if (patch_area_.width > 0 && SameOutside(patch_area_)) {
+    step.area = patch_area_;
+  }
+  return step;
+}
+
+void Dashboard::OnDrawn(bool ok, std::int64_t now_ms) {
+  drawn_at_ = now_ms;
+  tap_kept_ = false;
+  if (screen_ == Screen::kOff || screen_ == Screen::kLowBattery) off_drawn_ = true;  // even if it failed
+  if (!ok) {
+    need_full_ = true;
+    draw_retry_at_ = now_ms + kDrawRetryMs;
+    return;
+  }
+  dirty_ = false;
+  std::memcpy(shown_, canvas_, sizeof(shown_));
+  drawn_frame_ = screen_ == Screen::kDeck ? frame_ : -1;
+  Patch patch;
+  const bool patched = PatchNow(&patch);
+  patch_area_ = patched ? deck_.area(patch) : Rect{};
+  covered_ = patched && patch != Patch::kStale;
+  failure_shown_ = patched && patch == Patch::kFailed;
+  if (drawing_full_) {
+    need_full_ = false;
+    full_due_ = false;
+    partials_ = 0;
+    last_full_ = now_ms;
+    ++full_refreshes_;
+  } else {
+    ++partial_refreshes_;
+    if (!drawing_clock_only_) ++partials_;
+  }
+  if (!drawing_clock_only_) settled_at_ = now_ms;
+  if (arriving_) {
+    arriving_ = false;
+    arrived_ = now_ms;
+  }
+  if (failed_new_) {
+    failed_new_ = false;
+    failed_until_ = now_ms + kFailedMs;
+  }
+}
+
+// --- What next -----------------------------------------------------------------------------------
+
+std::int64_t Dashboard::WakeAt(const Time& time) const {
+  std::int64_t at = std::numeric_limits<std::int64_t>::max();
+  const auto consider = [&](bool applies, std::int64_t when) {
+    if (applies) at = std::min(at, when);
+  };
+  for (int i = 0; i < kButtonCount; ++i) {
+    const bool records = BindingFor(static_cast<Button>(i), true).choice == Choice::kRecord;
+    consider(presses_[i].down && !presses_[i].used, presses_[i].at + (records ? kTapMs : kHoldMs) + kReleaseMs);
+  }
+  consider(recording_, record_from_ + kRecordMaxMs);
+  consider(dirty_ && screen_ != Screen::kNothing, draw_retry_at_);
+  const bool over = posting_ && RepeatOver(time.ms);
+  consider(configured_ && !in_flight_ && !recording_ && !over, posting_ ? post_at_ : next_poll_);
+  if (PressPending() || recording_) return at;  // the rest waits for the button
+  consider(screen_ == Screen::kNothing, kQuietStartMs);
+  consider(screen_ == Screen::kNoKeyferry, note_until_);
+  consider(failed_, failed_until_);
+  consider(Waiting() && !busy_shown_, busy_from_);
+  if (screen_ == Screen::kDeck) {
+    const int idle = deck_.idle_seconds(frame_);
+    consider(idle > 0 && !Waiting(), std::max(arrived_, last_press_) + idle * std::int64_t{1000});
+    consider(!stale_ && deck_.stale_seconds() > 0, last_contact_ + deck_.stale_seconds() * std::int64_t{1000});
+    consider(ClockShown() && time.unix_ms > 0, time.ms + kMinuteMs - time.unix_ms % kMinuteMs);
+  }
+  return at;
+}
+
+Step Dashboard::Next(const Time& time) {
+  Step step;
+  if (off_drawn_) {
+    step.kind = Step::Kind::kPowerOff;
+    return step;
+  }
+  Advance(time);
+  const bool leaving = screen_ == Screen::kOff || screen_ == Screen::kLowBattery;
+  if (keyferry_step_ && !leaving) {
+    keyferry_step_ = false;
+    step.kind = Step::Kind::kKeyferry;
+    return step;
+  }
+  if (record_step_) {
+    record_step_ = false;
+    step.kind = Step::Kind::kRecord;
+    return step;
+  }
+  if (stop_step_) {
+    stop_step_ = false;
+    step.kind = Step::Kind::kStopRecording;
+    return step;
+  }
+  // Requests run alongside a refresh, so they start before it.
+  const bool over = posting_ && RepeatOver(time.ms);
+  if (configured_ && !leaving && !in_flight_ && !recording_ && !over && time.ms >= (posting_ ? post_at_ : next_poll_)) {
+    in_flight_ = true;
+    in_flight_kind_ = posting_ ? post_kind_ : RequestKind::kPoll;
+    if (posting_) {
+      ++post_sends_;
+    } else {
+      last_poll_ = time.ms;
+    }
+    step.kind = Step::Kind::kRequest;
+    step.request = in_flight_kind_;
+    step.repeat = posting_ && post_sends_ > 1;
+    return step;
+  }
+  if (blink_step_) {
+    blink_step_ = false;
+    step.kind = Step::Kind::kBlink;
+    return step;
+  }
+  if (dirty_ && screen_ != Screen::kNothing && time.ms >= draw_retry_at_) {
+    Compose();
+    if (!need_full_ && !full_due_ && !leaving && std::memcmp(canvas_, shown_, sizeof(canvas_)) == 0) {
+      dirty_ = false;  // the panel already shows it
+      if (arriving_) arrived_ = time.ms;
+      arriving_ = false;
+    } else {
+      return DrawStep();
+    }
+  }
+  step.until_ms = WakeAt(time);
+  return step;
+}
+
+}  // namespace keyferry::note4

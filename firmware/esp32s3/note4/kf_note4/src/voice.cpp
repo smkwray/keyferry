@@ -1,0 +1,162 @@
+#include "voice.h"
+
+#include <algorithm>
+#include <atomic>
+
+#include "board.h"
+#include "driver/gpio.h"
+#include "driver/i2s_std.h"
+#include "esp_codec_dev.h"
+#include "esp_codec_dev_defaults.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+namespace keyferry::note4 {
+namespace {
+
+constexpr char kTag[] = "voice";
+constexpr int kSampleRate = 16000;
+constexpr float kGainDb = 30.0f;
+constexpr std::size_t kBlockBytes = 20 * 2 * kSampleRate / 1000;  // 20 ms
+constexpr std::size_t kLeastBytes = 300 * 2 * kSampleRate / 1000;
+constexpr std::size_t kThumpBytes = 200 * 2 * kSampleRate / 1000;  // the chip's input settling after power-up
+constexpr gpio_num_t kPins[] = {GPIO_NUM_14, GPIO_NUM_15, GPIO_NUM_38, GPIO_NUM_16};  // MCLK, BCLK, WS, data in
+
+std::uint8_t* g_buffer = nullptr;
+std::atomic<std::size_t> g_bytes{0};
+std::atomic<bool> g_stop{false};
+SemaphoreHandle_t g_done = nullptr;
+bool g_recording = false;  // a task runs that will give g_done
+
+// Everything one recording needs; the destructor puts it all away, also after a partial start.
+class Microphone {
+ public:
+  Microphone() {
+    AudioPower(true);
+    vTaskDelay(pdMS_TO_TICKS(20) + 1);
+  }
+  ~Microphone() {
+    if (device_ != nullptr) {
+      esp_codec_dev_close(device_);
+      esp_codec_dev_delete(device_);
+    }
+    if (codec_ != nullptr) audio_codec_delete_codec_if(codec_);
+    if (gpio_ != nullptr) audio_codec_delete_gpio_if(gpio_);
+    if (control_ != nullptr) audio_codec_delete_ctrl_if(control_);
+    if (data_ != nullptr) audio_codec_delete_data_if(data_);
+    if (rx_ != nullptr) {
+      if (!open_) i2s_channel_disable(rx_);  // closing the device did it
+      i2s_del_channel(rx_);
+    }
+    // No current into the unpowered chip.
+    gpio_config_t pins{};
+    for (const gpio_num_t pin : kPins) pins.pin_bit_mask |= 1ULL << pin;
+    pins.mode = GPIO_MODE_DISABLE;
+    gpio_config(&pins);
+    AudioPower(false);
+  }
+  Microphone(const Microphone&) = delete;
+  Microphone& operator=(const Microphone&) = delete;
+
+  bool Start() {
+    i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    if (i2s_new_channel(&channel, nullptr, &rx_) != ESP_OK) return false;
+    i2s_std_config_t format{};
+    format.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(kSampleRate);
+    format.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
+    format.gpio_cfg.mclk = kPins[0];
+    format.gpio_cfg.bclk = kPins[1];
+    format.gpio_cfg.ws = kPins[2];
+    format.gpio_cfg.dout = I2S_GPIO_UNUSED;
+    format.gpio_cfg.din = kPins[3];
+    if (i2s_channel_init_std_mode(rx_, &format) != ESP_OK || i2s_channel_enable(rx_) != ESP_OK) return false;
+
+    audio_codec_i2s_cfg_t i2s{};
+    i2s.port = I2S_NUM_0;
+    i2s.rx_handle = rx_;
+    data_ = audio_codec_new_i2s_data(&i2s);
+    audio_codec_i2c_cfg_t i2c{};
+    i2c.port = I2C_NUM_0;
+    i2c.addr = ES8311_CODEC_DEFAULT_ADDR;
+    i2c.bus_handle = I2cBus();
+    control_ = audio_codec_new_i2c_ctrl(&i2c);
+    gpio_ = audio_codec_new_gpio();
+    if (data_ == nullptr || control_ == nullptr || gpio_ == nullptr) return false;
+    es8311_codec_cfg_t es8311{};
+    es8311.ctrl_if = control_;
+    es8311.gpio_if = gpio_;
+    es8311.codec_mode = ESP_CODEC_DEV_WORK_MODE_ADC;
+    es8311.pa_pin = -1;  // BoardInit keeps the speaker amplifier off
+    es8311.use_mclk = true;
+    codec_ = es8311_codec_new(&es8311);
+    if (codec_ == nullptr) return false;
+    esp_codec_dev_cfg_t config{};
+    config.dev_type = ESP_CODEC_DEV_TYPE_IN;
+    config.codec_if = codec_;
+    config.data_if = data_;
+    device_ = esp_codec_dev_new(&config);
+    if (device_ == nullptr) return false;
+    esp_codec_dev_sample_info_t sample{};
+    sample.sample_rate = kSampleRate;
+    sample.channel = 1;
+    sample.bits_per_sample = 16;
+    open_ = esp_codec_dev_open(device_, &sample) == ESP_CODEC_DEV_OK;
+    return open_ && esp_codec_dev_set_in_gain(device_, kGainDb) == ESP_CODEC_DEV_OK;
+  }
+
+  bool Read(std::uint8_t* block, std::size_t bytes) {
+    return esp_codec_dev_read(device_, block, static_cast<int>(bytes)) == ESP_CODEC_DEV_OK;
+  }
+
+ private:
+  i2s_chan_handle_t rx_ = nullptr;
+  const audio_codec_data_if_t* data_ = nullptr;
+  const audio_codec_ctrl_if_t* control_ = nullptr;
+  const audio_codec_gpio_if_t* gpio_ = nullptr;
+  const audio_codec_if_t* codec_ = nullptr;
+  esp_codec_dev_handle_t device_ = nullptr;
+  bool open_ = false;
+};
+
+void RecordTask(void*) {
+  {
+    Microphone microphone;
+    bool ok = microphone.Start();
+    std::size_t at = 0;
+    while (ok && !g_stop.load() && at + kBlockBytes <= kMaxVoiceBytes) {
+      ok = microphone.Read(g_buffer + at, kBlockBytes);
+      if (ok) at += kBlockBytes;
+    }
+    if (!ok) ESP_LOGE(kTag, "the audio chip did not deliver");
+    std::fill_n(g_buffer, std::min(at, kThumpBytes), 0);
+    // A live microphone is never exactly silent.
+    const bool sound = std::any_of(g_buffer, g_buffer + at, [](std::uint8_t byte) { return byte != 0; });
+    g_bytes.store(ok && sound && at >= kLeastBytes ? at : 0);
+  }
+  xSemaphoreGive(g_done);
+  vTaskDelete(nullptr);
+}
+
+}  // namespace
+
+bool VoiceStart(std::uint8_t* buffer) {
+  if (g_done == nullptr) g_done = xSemaphoreCreateBinary();
+  if (g_done == nullptr || buffer == nullptr) return false;
+  g_buffer = buffer;
+  g_bytes.store(0);
+  g_stop.store(false);
+  g_recording = xTaskCreate(RecordTask, "voice", 4096, nullptr, 8, nullptr) == pdPASS;
+  return g_recording;
+}
+
+std::size_t VoiceStop() {
+  if (!g_recording) return 0;
+  g_recording = false;
+  g_stop.store(true);
+  xSemaphoreTake(g_done, portMAX_DELAY);
+  return g_bytes.load();
+}
+
+}  // namespace keyferry::note4
