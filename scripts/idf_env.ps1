@@ -6,6 +6,7 @@ param(
     [switch]$NoCcache
 )
 
+$ToolchainRoot = (Resolve-Path -LiteralPath $ToolchainRoot).Path  # CMake runs the tools from elsewhere
 $idfExport = Join-Path $ToolchainRoot ".tools\esp-idf-v$IdfVersion\export.ps1"
 $idfTools = Join-Path $ToolchainRoot ".tools\idf-tools-v$IdfVersion"
 if (-not (Test-Path -LiteralPath $idfExport -PathType Leaf)) {
