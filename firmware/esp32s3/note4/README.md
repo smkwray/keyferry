@@ -66,6 +66,9 @@ Anyone with the private key can authorize code that runs with full access to bot
 and their stored credentials. To replace a lost key, install a new public key over USB. This
 changes which signatures are trusted and keeps the saved sequence. Cable installs need no key.
 
+A signed file can be installed until a later-signed one has been confirmed over Wi-Fi. That includes one whose
+trial failed, and a cable install does not change it. To retire such a file, sign and install a newer one over Wi-Fi.
+
 ## Buttons
 
 The host decides what the buttons do on its screens. On the screens the device draws by itself, tap OK to

@@ -140,7 +140,8 @@ valid time it leaves the rectangle white.
 
 Change the command number and set kind 8 in a poll response. Keep the HTTPS connection open for
 `GET /v1/firmware`, which uses the same pinned TLS, bearer token and device report. The first deck
-after a boot establishes the command number without acting on it. Use a new number for each attempt.
+after a boot establishes the command number without acting on it. Use a new number for each attempt. Set the
+kind back to 0 under the same number once the device has the deck: on battery, kind 8 keeps its radio on.
 The device allows two minutes for the body. Its exact `Content-Length` is 144 plus the image length.
 
 | Offset | Size | Field |
@@ -168,7 +169,7 @@ it writes the inactive slot. It selects the new image only after ESP-IDF's image
 | `ok` | Trial confirmed |
 
 During a trial the dashboard limits poll intervals to 15 seconds, including on battery. It ignores
-restart and Keyferry requests. Confirmation needs both a valid deck this boot and 30 seconds of
+restart and Keyferry requests, and turning it off returns to the previous slot. Confirmation needs both a valid deck this boot and 30 seconds of
 uptime. It stores the sequence before marking the slot valid. A reset before confirmation, including
 the automatic reset at five minutes, makes the bootloader return to the previous slot. If power fails
 between saving the sequence and confirming the slot, sign again with a later timestamp. Refusal and
