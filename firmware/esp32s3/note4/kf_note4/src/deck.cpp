@@ -11,7 +11,6 @@ constexpr std::size_t kFrameBytes = 36;
 constexpr std::size_t kPatchBytes = 16;
 constexpr std::size_t kClockBytes = 56;
 constexpr std::size_t kZoneBytes = 48;
-constexpr int kMaxFrames = 96;
 constexpr int kMaxActions = 160;
 constexpr int kMaxPatches = 8;
 constexpr int kMinPollSeconds = 5;

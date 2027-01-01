@@ -114,8 +114,10 @@ class Dashboard {
   void TakeDeck(bool answer, std::int64_t now);
   void Advance(const Time& time);
   void AdvanceBackground(const Time& time);
+  void SortAlarms();
   int FirstAlarm() const;
   std::int64_t AlarmIn(const Time& time) const;
+  bool AlarmFirst(const Time& time) const;
   void RingAlarm(std::int64_t now);
   void StopRinging(std::int64_t now);
   bool Waiting() const { return posting_ || user_fetch_; }
@@ -154,6 +156,7 @@ class Dashboard {
   bool has_reply_ = false;
   Reply reply_ = Reply::kNoAnswer;
   Deck incoming_;
+  std::int64_t incoming_unix_ = 0;  // when it came
   std::int64_t last_contact_ = -1;
   std::int64_t last_poll_ = 0;
   std::int64_t next_poll_ = 0;
@@ -182,10 +185,11 @@ class Dashboard {
   bool stop_step_ = false;
   std::int64_t record_from_ = 0;
 
-  std::int64_t alarms_from_ = std::numeric_limits<std::int64_t>::max();  // Unix ms; earlier ones came too late
+  bool to_ring_[kMaxFrames] = {};  // the frame's alarm came in time and has not rung
   bool ringing_ = false;
   bool sounding_ = false;  // what the caller was last told
   std::int64_t ring_until_ = 0;
+  std::int64_t deaf_until_ = 0;  // a press from before is meant for an alarm that has just ended
   std::uint32_t ring_alarm_ = 0;  // when it was due
 
   bool blink_step_ = false;

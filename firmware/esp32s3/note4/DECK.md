@@ -185,8 +185,9 @@ trial result and keeps the stored sequence.
 ## Alarms
 
 When a frame's alarm is due, the device shows that frame, plays a chime and blinks the LED until somebody presses
-a button, or for 60 seconds. That press does nothing else, whatever the button is bound to. It works on
-battery and without the network, within about a second of the host's time.
+a button, or for 60 seconds. That press does nothing else, whatever the button is bound to. Nor does one within a
+second after an alarm has ended by itself. It works on battery and without the network, within about a second of
+the host's time.
 
 - An alarm is its frame's key and its time. It rings once, also when later decks still carry it and after a restart.
   The device remembers the last 16. Another time under the same key is a new alarm.
@@ -194,8 +195,8 @@ battery and without the network, within about a second of the host's time.
 - Alarms that are due together ring one after the other, and each needs its own press.
 - A press that may still become a hold, and a recording, go first. A refresh that has begun does too; a full one
   takes about two seconds.
-- While it rings, the device goes on polling. A deck without that alarm, or with another time for it, ends it. The
-  answer to a POST is shown, and a restart or Keyferry command carried out, once it is silent.
+- While it rings, the device goes on polling. A deck without that alarm, or with another time for it, ends it. Any
+  other answer to a POST is shown, and a restart or Keyferry command carried out, once it is silent.
 - No patch covers the frame while it rings, and its idle time starts afterwards.
 - The device needs the time and the deck. After a restart it has no alarms until it has reached the host. Nothing
   rings in Keyferry or while the device is off.

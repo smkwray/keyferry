@@ -13,6 +13,7 @@ inline constexpr int kPanelStride = kPanelWidth / 8;
 inline constexpr std::size_t kPictureBytes = static_cast<std::size_t>(kPanelStride) * kPanelHeight;
 inline constexpr std::size_t kMaxDeckBytes = 1u << 20;
 inline constexpr std::size_t kTokenBytes = 16;
+inline constexpr int kMaxFrames = 96;
 inline constexpr int kDeckRevision = 2;  // of the format, for the host: 2 added alarms
 
 struct Rect {

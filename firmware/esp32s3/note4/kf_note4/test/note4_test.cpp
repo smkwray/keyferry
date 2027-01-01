@@ -1272,6 +1272,24 @@ void TestAlarms() {
   bench.Down(Button::kOk);
   CHECK(bench.Quietly(1000).request == RequestKind::kAct);
 
+  // Nor does a press that came too late to stop it, seen before or after the end.
+  const struct {
+    std::int64_t down, seen;
+    bool acts;
+  } kPresses[] = {{159990, 160010, false}, {160900, 160900, false}, {161100, 161100, true}};
+  for (const auto& press : kPresses) {
+    bench = Timed(deck);
+    bench.Quietly(press.seen - bench.now);
+    CHECK(!bench.ringing && bench.Shows(0xF1));
+    bench.dashboard->OnButton(Button::kDown, true, press.down);
+    bench.Up(Button::kDown);
+    bench.Quietly(1000);
+    CHECK(bench.Shows(press.acts ? 0xF2 : 0xF1));
+    bench.Tap(Button::kUp);  // and the next one acts
+    bench.Quietly(1000);
+    CHECK(bench.Shows(press.acts ? 0xF1 : 0xF0));
+  }
+
   // Without the time, never.
   bench = Started(deck);
   bench.Quietly(300000);
@@ -1302,13 +1320,13 @@ void TestSeveralAlarms() {
   bench.Quietly(130000 - bench.now);
   CHECK(bench.ringing && bench.Shows(0xF0) && bench.rings.back().first == 130000);
 
-  // More than the device remembers still come to an end.
+  // More than the device remembers, and each of them once.
   spec.frames = std::vector<FrameSpec>(20, FrameSpec(spec.frames[1]));
   for (std::uint32_t i = 0; i < 20; ++i) spec.frames[i].key = i;
   const Bytes many = Encode(spec);
   bench = Timed(many);
   bench.Quietly(3600000);
-  CHECK(!bench.ringing && bench.rings.size() >= 16 && bench.rings.size() <= 20);
+  CHECK(!bench.ringing && bench.rings.size() == 20);
 }
 
 void TestAlarmOnce() {
@@ -1362,6 +1380,42 @@ void TestAlarmWaits() {
   bench.Run();
   CHECK(!bench.ringing && bench.Shows(0xF2));
 
+  // The same when both come during one refresh, or when the last attempt fails just then.
+  for (const Reply reply : {Reply::kDeck, Reply::kRefused}) {
+    bench = Timed(deck);
+    bench.Tap(Button::kDown);
+    bench.Quietly(28000 - bench.now);
+    bench.Down(Button::kOk);
+    CHECK(bench.Quietly(1000).request == RequestKind::kAct && bench.now < 30000);
+    bench.Up(Button::kOk);
+    bench.now = 30100;
+    bench.Answer(reply, &answered);
+    bench.Run();
+    CHECK(bench.ringing && bench.Shows(0xF1) && bench.Patched() == 0xF1);
+    bench.Tap(Button::kUp);
+    bench.Run();
+    CHECK(!bench.ringing && bench.Shows(reply == Reply::kDeck ? 0xF2 : 0xF1));
+    CHECK(reply == Reply::kDeck || bench.Patched() == 0x22);
+  }
+  // An answer that takes the alarm away ends it, or keeps it from ringing.
+  DeckSpec cancelled = Sample();
+  cancelled.id = 77;
+  cancelled.start = 2;
+  const Bytes without = Encode(cancelled);
+  for (const std::int64_t at : {30100, 31000}) {
+    bench = Timed(deck);
+    bench.Tap(Button::kDown);
+    bench.Quietly(28000 - bench.now);
+    bench.Down(Button::kOk);
+    CHECK(bench.Quietly(1000).request == RequestKind::kAct);
+    bench.Up(Button::kOk);
+    if (at == 31000) CHECK(bench.Until(at).kind == kWait && bench.ringing);
+    bench.now = at;
+    bench.Answer(Reply::kDeck, &without);
+    bench.Run();
+    CHECK(!bench.ringing && bench.Shows(0xF2) && bench.rings.size() == (at == 31000 ? 1u : 0u));
+  }
+
   // For a recording, and then for no longer.
   bench = Timed(deck);
   bench.Tap(Button::kDown);
@@ -1412,9 +1466,23 @@ void TestAlarmDecks() {
     bench.Quietly(5000);
     CHECK(bench.ringing == (late == 60000) && (!bench.ringing || bench.rings[0].first == came));
   }
+  // Also while another waits for its turn, which itself stays in time.
+  Bench bench;
+  const Bytes two = Encode(Alarms(100000, 100000));
+  bench = Timed(two);
+  bench.Quietly(145000 - bench.now);
+  CHECK(bench.ringing && bench.Shows(0xF1));
+  DeckSpec more = Alarms(100000, 100000);
+  more.frames[0].alarm = At(80000);
+  const Bytes three = Encode(more);
+  Polled(bench, three);
+  CHECK(bench.now < 159000);
+  bench.Quietly(200000);
+  CHECK(bench.rings == Rings({{100000, 160000}, {160000, 220000}}));
+
   // The clock was behind: the alarm was there in time.
   const Bytes deck = Encode(Alarms(100000));
-  Bench bench = Timed(deck);
+  bench = Timed(deck);
   CHECK(bench.For(20000).kind == kRequest);
   bench.unix_base += 200000;
   bench.Answer(Reply::kUnchanged);

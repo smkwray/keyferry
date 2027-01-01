@@ -16,6 +16,7 @@ constexpr std::int64_t kNoteMs = 4000;
 constexpr std::int64_t kQuietStartMs = 6000;  // before any local screen appears after power-up
 constexpr std::int64_t kRecordMaxMs = 60000;
 constexpr std::int64_t kRingMs = 60000;
+constexpr std::int64_t kRungMs = 1000;         // to react to an alarm that has just ended by itself
 constexpr std::int64_t kAlarmLateMs = 60000;  // at most, when its deck arrives
 constexpr std::int64_t kUpdateMs = 180000;    // nothing can ring while one is fetched, written and started
 constexpr std::int64_t kNever = std::numeric_limits<std::int64_t>::max();
@@ -77,12 +78,12 @@ void Dashboard::OnButton(Button button, bool down, std::int64_t at_ms) {
   Press& press = presses_[static_cast<int>(button)];
   if (down == press.down) return;
   if (down) {
-    press = Press{true, ringing_, at_ms};
+    const bool for_alarm = ringing_ || at_ms < deaf_until_;
+    press = Press{true, for_alarm, at_ms};
     last_press_ = at_ms;
-    if (ringing_) {  // the press does nothing else
-      StopRinging(at_ms);
-      return;
-    }
+    if (ringing_) StopRinging(at_ms);
+    deaf_until_ = 0;  // the next one is a press like any other
+    if (for_alarm) return;  // it does nothing else
     may_repeat_ = false;
     for (const Press& other : presses_) {
       if (&other != &press && other.down) {
@@ -259,12 +260,11 @@ void Dashboard::OnReply(Reply reply, const Deck& deck, const Time& time) {
   update_busy_ = recording_ || posting_;
   has_reply_ = true;
   reply_ = reply;
-  if (reply == Reply::kDeck) incoming_ = deck;
-  if (reply == Reply::kDeck || reply == Reply::kUnchanged) {
-    last_contact_ = time.ms;
-    // An alarm that is already waiting for its turn stays in time.
-    if (time.unix_ms > 0 && AlarmIn(time) > 0) alarms_from_ = time.unix_ms - kAlarmLateMs;
+  if (reply == Reply::kDeck) {
+    incoming_ = deck;
+    incoming_unix_ = time.unix_ms;
   }
+  if (reply == Reply::kDeck || reply == Reply::kUnchanged) last_contact_ = time.ms;
 }
 
 void Dashboard::ApplyReply(std::int64_t now) {
@@ -305,6 +305,7 @@ void Dashboard::TakeDeck(bool answer, std::int64_t now) {
   if (!first && incoming_.alert() != deck_.alert()) blink_step_ = true;
   if (ringing_ && (kept < 0 || incoming_.alarm(kept) != ring_alarm_)) StopRinging(now);
   const bool commanded = !first && incoming_.command_number() != deck_.command_number();
+  SortAlarms();
   deck_ = incoming_;
   if (kept >= 0) {
     frame_ = kept;
@@ -336,15 +337,31 @@ void Dashboard::OnRecorded(bool usable, std::int64_t now_ms) {
 
 // --- Alarms --------------------------------------------------------------------------------------
 
+// Which alarms of the incoming deck are to ring. One that the present deck has too stays as it is, so it is not
+// late while it waits for its turn.
+void Dashboard::SortAlarms() {
+  bool to_ring[kMaxFrames] = {};
+  for (int i = 0; i < incoming_.frames(); ++i) {
+    const std::uint32_t at = incoming_.alarm(i);
+    if (at == 0) continue;
+    const std::uint32_t key = incoming_.key(i);
+    const int before = deck_.loaded() ? deck_.Find(key) : -1;
+    if (before >= 0 && deck_.alarm(before) == at) {
+      to_ring[i] = to_ring_[before];
+      continue;
+    }
+    const bool rang = std::any_of(std::begin(rung_->last), std::end(rung_->last),
+                                  [&](const auto& rung) { return rung.at == at && rung.key == key; });
+    to_ring[i] = !rang && at * std::int64_t{1000} >= incoming_unix_ - kAlarmLateMs;
+  }
+  std::copy(std::begin(to_ring), std::end(to_ring), to_ring_);
+}
+
 // The frame with the earliest alarm that is still to ring, or -1.
 int Dashboard::FirstAlarm() const {
   int first = -1;
   for (int i = 0; deck_.loaded() && i < deck_.frames(); ++i) {
-    const std::uint32_t at = deck_.alarm(i);
-    if (at == 0 || at * std::int64_t{1000} < alarms_from_ || (first >= 0 && at >= deck_.alarm(first))) continue;
-    const bool rang = std::any_of(std::begin(rung_->last), std::end(rung_->last),
-                                  [&](const auto& rung) { return rung.at == at && rung.key == deck_.key(i); });
-    if (!rang) first = i;
+    if (to_ring_[i] && (first < 0 || deck_.alarm(i) < deck_.alarm(first))) first = i;
   }
   return first;
 }
@@ -355,12 +372,20 @@ std::int64_t Dashboard::AlarmIn(const Time& time) const {
   return first < 0 || time.unix_ms <= 0 ? kNever : deck_.alarm(first) * std::int64_t{1000} - time.unix_ms;
 }
 
+// What became of a POST is shown once the alarm's screen has been: of one that rings or is due. An answer
+// without that alarm ends it instead.
+bool Dashboard::AlarmFirst(const Time& time) const {
+  if (!ringing_ && (screen_ != Screen::kDeck || AlarmIn(time) > 0)) return false;
+  if (!has_reply_ || reply_ != Reply::kDeck) return true;
+  const int frame = ringing_ ? frame_ : FirstAlarm();
+  const int next = incoming_.Find(deck_.key(frame));
+  return next >= 0 && incoming_.alarm(next) == deck_.alarm(frame);
+}
+
 void Dashboard::RingAlarm(std::int64_t now) {
   const int frame = FirstAlarm();
-  auto& rung = rung_->last[rung_->count++ % std::size(rung_->last)];
-  // What is forgotten must not ring again.
-  alarms_from_ = std::max(alarms_from_, (rung.at + std::int64_t{1}) * 1000);
-  rung = {deck_.key(frame), deck_.alarm(frame)};
+  to_ring_[frame] = false;
+  rung_->last[rung_->count++ % std::size(rung_->last)] = {deck_.key(frame), deck_.alarm(frame)};
   Go(frame, now);
   Ring(now, kRingMs);
 }
@@ -375,6 +400,7 @@ void Dashboard::Ring(std::int64_t now_ms, std::int64_t length_ms) {
 
 void Dashboard::StopRinging(std::int64_t now) {
   ringing_ = false;
+  deaf_until_ = now + kRungMs;
   arrived_ = now;  // the idle time starts here
   dirty_ = true;
 }
@@ -400,9 +426,8 @@ void Dashboard::Advance(const Time& time) {
 void Dashboard::AdvanceBackground(const Time& time) {
   const std::int64_t now = time.ms;
   if (ringing_ && now >= ring_until_) StopRinging(now);
-  // What became of a POST is shown once the alarm's screen has been.
-  if (has_reply_ && (!ringing_ || in_flight_kind_ == RequestKind::kPoll || RepeatNext(now))) ApplyReply(now);
-  if (posting_ && !in_flight_ && !ringing_ && RepeatOver(now)) GiveUpPost(now);
+  if (has_reply_ && (in_flight_kind_ == RequestKind::kPoll || RepeatNext(now) || !AlarmFirst(time))) ApplyReply(now);
+  if (posting_ && !in_flight_ && RepeatOver(now) && !AlarmFirst(time)) GiveUpPost(now);
   if (low_readings_ >= kLowReadings) {
     Show(Screen::kLowBattery);
     ringing_ = false;
