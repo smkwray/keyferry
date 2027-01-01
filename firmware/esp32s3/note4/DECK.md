@@ -172,7 +172,8 @@ restart and Keyferry requests. Confirmation needs both a valid deck this boot an
 uptime. It stores the sequence before marking the slot valid. A reset before confirmation, including
 the automatic reset at five minutes, makes the bootloader return to the previous slot. If power fails
 between saving the sequence and confirming the slot, sign again with a later timestamp. Refusal and
-transfer failure reports last until another attempt or a restart.
+transfer failure reports last until another attempt or a restart. A full cable install clears the
+trial result and keeps the stored sequence.
 
 ## Device behavior
 

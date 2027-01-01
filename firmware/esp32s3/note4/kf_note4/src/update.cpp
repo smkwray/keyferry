@@ -106,8 +106,16 @@ void CheckUpdateBoot() {
     g_busy.test_and_set();
     g_status = "pending";
   } else if (g_record.candidate != 0) {
-    // A reset before confirmation makes the bootloader return here in the old slot.
-    g_status = g_record.slot == running->subtype && g_record.confirmed == g_record.candidate ? "ok" : "rolled-back";
+    // A cable install clears both selectors but keeps the sequence. Only a trial leaves a
+    // selector for the other slot, marked aborted by the bootloader if the trial reset.
+    const auto* other = esp_ota_get_next_update_partition(nullptr);
+    if (other != nullptr && esp_ota_get_state_partition(other, &state) == ESP_OK) {
+      if (g_record.slot == running->subtype && g_record.confirmed == g_record.candidate) {
+        g_status = "ok";
+      } else if (state == ESP_OTA_IMG_ABORTED || state == ESP_OTA_IMG_INVALID) {
+        g_status = "rolled-back";
+      }
+    }
   }
 }
 
