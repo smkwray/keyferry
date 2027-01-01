@@ -19,7 +19,7 @@ struct NetworkRequest {
   const std::uint8_t* voice = nullptr;
   std::size_t voice_bytes = 0;
   std::uint8_t* answer = nullptr;  // room for kMaxDeckBytes, left alone until the next request
-  char report[224] = {};           // for X-Device
+  char report[288] = {};           // for X-Device
 };
 
 struct NetworkAnswer {

@@ -17,6 +17,7 @@
 #include "deck.h"
 #include "screens.h"
 #include "settings.h"
+#include "update.h"
 
 using namespace keyferry::note4;
 
@@ -285,8 +286,9 @@ void TestDeckRejects() {
   CHECK(!with(16, 0, 1) && !with(16, 97, 1) && !with(16, 4, 1));
   CHECK(!with(17, 161, 1) && !with(18, 9, 1) && !with(19, 1, 1));
   CHECK(!with(20, 3, 1) && !with(21, 3, 1) && !with(26, 1, 2));
-  CHECK(with(88, 1, 4) && with(92, 5, 1) && with(92, 7, 1));  // commands: Keyferry and restart, nothing else
-  CHECK(!with(92, 2, 1) && !with(92, 6, 1) && !with(92, 8, 1) && !with(93, 1, 1) && !with(95, 1, 1));
+  CHECK(with(88, 1, 4) && with(92, 5, 1) && with(92, 7, 1) && with(92, 8, 1));
+  CHECK(!with(92, 2, 1) && !with(92, 6, 1) && !with(92, 9, 1) && !with(93, 1, 1) && !with(95, 1, 1));
+  CHECK(!with(frame1 + 20, 8, 1) && !with(frame1 + 26, 8, 1));  // never a button binding
   CHECK(!with(36, tables - 1, 4) && !with(36, total - 10, 4) && !with(36, 0xFFFFFFFF, 4));
   CHECK(!with(36, 0, 4));                                      // a frame wants the clock
   CHECK(!with(40, ' ', 1));                                    // zone with a space
@@ -991,6 +993,82 @@ void TestRefreshPolicy() {
   CHECK(bench.draws.size() == draws + 1 && bench.draws.back().full);
 }
 
+void TestUpdate() {
+  Bytes bytes(kUpdateHeader);
+  std::memcpy(bytes.data(), "NKU1", 4);
+  Poke(bytes, 4, 4096, 4);
+  Poke(bytes, 8, 17, 4);
+  Poke(bytes, 12, 1, 4);
+  std::memcpy(bytes.data() + 16, "zectrix_note4", 13);
+  constexpr std::uint64_t sequence = (1ULL << 32) + 17;
+  constexpr std::size_t total = kUpdateHeader + 4096;
+  UpdateHeader header{};
+  CHECK(ParseUpdate(bytes.data(), bytes.size(), total, sequence - 1, &header));
+  CHECK(header.sequence == sequence && header.length == 4096);
+  CHECK(!ParseUpdate(bytes.data(), bytes.size(), total, sequence, &header));
+  CHECK(!ParseUpdate(bytes.data(), bytes.size(), total, sequence + 1, &header));
+  CHECK(!ParseUpdate(bytes.data(), bytes.size(), total - 1, 0, &header));
+  CHECK(!ParseUpdate(bytes.data(), bytes.size(), total + 1, 0, &header));
+  for (std::size_t i = 0; i < bytes.size(); ++i) CHECK(!ParseUpdate(bytes.data(), i, total, 0, &header));
+  for (int i = 0; i < 48; ++i) {
+    if (i >= 4 && i < 16) continue;
+    bytes[i] ^= 1;
+    CHECK(!ParseUpdate(bytes.data(), bytes.size(), total, 0, &header));
+    bytes[i] ^= 1;
+  }
+  for (const auto length : {0u, 1u, 4u << 20, (4u << 20) + 1, 0xFFFFFFFFu}) {
+    Poke(bytes, 4, length, 4);
+    CHECK(ParseUpdate(bytes.data(), bytes.size(), kUpdateHeader + length, 0, &header) ==
+          (length > 0 && length <= kSlotBytes));
+  }
+  CHECK(!EnoughPower(false, 49) && EnoughPower(false, 50) && EnoughPower(true, 0));
+  CHECK(CheckTrial(29999, true) == Trial::kWait && CheckTrial(30000, true) == Trial::kConfirm);
+  CHECK(CheckTrial(299999, false) == Trial::kWait && CheckTrial(299999, true) == Trial::kConfirm);
+  CHECK(CheckTrial(300000, false) == Trial::kRollBack && CheckTrial(300000, true) == Trial::kRollBack);
+
+  DeckSpec spec = Sample();
+  const Bytes first = Encode(spec);
+  spec.command = Choice::kUpdate;
+  spec.command_number = 1;
+  const Bytes update = Encode(spec);
+  Bench bench = Started(first);
+  CHECK(bench.For(20000).kind == kRequest);
+  bench.Answer(Reply::kDeck, &update);
+  Step step = bench.Run();
+  CHECK(step.kind == Step::Kind::kUpdate && step.request == RequestKind::kFirmware);
+  CHECK(bench.Run().kind == kWait && bench.Shows(0xF0));  // transfer failed
+  CHECK(bench.For(20000).kind == kRequest);
+  bench.Answer(Reply::kDeck, &update);
+  CHECK(bench.Run().kind == kWait);  // one attempt per command
+  bench = Acting(first);
+  bench.Answer(Reply::kDeck, &update);
+  step = bench.Run();
+  CHECK(step.kind == Step::Kind::kRefuseUpdate);
+  bench = OnItem(first, 2);
+  CHECK(bench.For(20000).kind == kRequest);
+  bench.Down(Button::kOk);
+  CHECK(bench.For(500).kind == Step::Kind::kRecord);
+  bench.Answer(Reply::kDeck, &update);
+  CHECK(bench.For(500).kind == kWait);
+  bench.Up(Button::kOk);
+  CHECK(bench.Run().kind == Step::Kind::kStopRecording);
+  bench.dashboard->OnRecorded(false, bench.now);
+  CHECK(bench.Run().kind == Step::Kind::kRefuseUpdate);
+  bench = Started(update);  // first command ignored
+  bench.dashboard->SetPending(true);
+  bench.dashboard->OnPower(false, 3900, bench.now);
+  for (int i = 0; i < 4; ++i) {
+    CHECK(bench.For(15000).kind == kRequest);
+    bench.Answer(Reply::kNoWifi);
+  }
+  spec.command = Choice::kKeyferry;
+  spec.command_number = 2;
+  const Bytes bridge = Encode(spec);
+  CHECK(bench.For(15000).kind == kRequest);
+  bench.Answer(Reply::kDeck, &bridge);
+  CHECK(bench.Run().kind == kWait);
+}
+
 void TestCommands() {
   DeckSpec spec = Sample();
   const auto answer = [&](Bench& bench, std::uint32_t number, Choice command) {
@@ -1167,7 +1245,7 @@ void TestRandomUse() {
 
 void TestScreens() {
   Bytes canvas(kPictureBytes);
-  for (int i = static_cast<int>(Screen::kNotSetUp); i <= static_cast<int>(Screen::kNoKeyferry); ++i) {
+  for (int i = static_cast<int>(Screen::kNotSetUp); i <= static_cast<int>(Screen::kUpdating); ++i) {
     DrawScreen(static_cast<Screen>(i), canvas.data());
     CHECK(canvas[0] == 0xFF);
     CHECK(std::any_of(canvas.begin(), canvas.end(), [](std::uint8_t byte) { return byte != 0xFF; }));
@@ -1197,6 +1275,7 @@ int main(int argc, char** argv) {
   TestDecksArriving();
   TestClock();
   TestRefreshPolicy();
+  TestUpdate();
   TestCommands();
   TestPollingAndStale();
   TestPower();

@@ -14,6 +14,7 @@
 #include "mbedtls/pk.h"
 #include "mbedtls/x509_crt.h"
 #include "nvs.h"
+#include "update.h"
 
 namespace keyferry::note4 {
 namespace {
@@ -130,6 +131,13 @@ void SendScreen() {
 void Handle(const char* line) {
   if (std::strncmp(line, "setup ", 6) == 0) {
     Setup(line + 6);
+  } else if (std::strncmp(line, "update-key ", 11) == 0) {
+    std::uint8_t point[kUpdateKey];
+    std::size_t size = 0;
+    const auto* encoded = reinterpret_cast<const unsigned char*>(line + 11);
+    const bool ok = mbedtls_base64_decode(point, sizeof(point), &size, encoded, std::strlen(line + 11)) == 0 &&
+                    size == sizeof(point) && StoreUpdateKey(point);
+    Answer(ok ? "ok" : "error cannot store update key");
   } else if (std::strcmp(line, "status") == 0) {
     static char text[640];
     std::strcpy(text, "status ");

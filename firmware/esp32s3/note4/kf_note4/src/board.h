@@ -25,6 +25,7 @@ bool ButtonsReported();  // the handler has been told everything the buttons did
 
 struct Power {
   bool external = true;
+  bool powered_now = false;  // without the grace period after disconnect
   int battery_mv = 0;  // 0 = unknown
   int percent = 0;
 };

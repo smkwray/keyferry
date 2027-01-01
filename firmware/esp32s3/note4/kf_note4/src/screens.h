@@ -16,6 +16,7 @@ enum class Screen : std::uint8_t {
   kLowBattery,
   kOff,
   kNoKeyferry,
+  kUpdating,
 };
 
 // `canvas` is one whole panel picture.

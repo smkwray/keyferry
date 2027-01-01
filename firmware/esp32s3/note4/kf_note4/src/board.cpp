@@ -286,7 +286,8 @@ bool ButtonDown(Button button) { return gpio_get_level(kButtonPins[static_cast<i
 Power ReadPower() {
   Power power;
   const std::int64_t now = NowMs();
-  if (gpio_get_level(kCharging) == 0 || gpio_get_level(kFull) != 0 || usb_serial_jtag_is_connected()) {
+  power.powered_now = gpio_get_level(kCharging) == 0 || gpio_get_level(kFull) != 0 || usb_serial_jtag_is_connected();
+  if (power.powered_now) {
     g_external_seen = now;
   }
   power.external = now - g_external_seen < kExternalHoldMs;

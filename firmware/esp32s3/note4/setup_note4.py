@@ -143,6 +143,8 @@ def main():
     setup.add_argument("--token-file", required=True)
     setup.add_argument("--wifi-ssid-file", action="append", required=True, help="up to three networks")
     setup.add_argument("--wifi-password-file", action="append", required=True, help="in the same order")
+    key = actions.add_parser("update-key", help="store a raw P-256 public key for signed firmware updates")
+    key.add_argument("public", type=Path)
     actions.add_parser("status", help="show what the device is doing")
     actions.add_parser("restart")
     actions.add_parser("forget", help="erase Wi-Fi, host and token")
@@ -154,9 +156,15 @@ def main():
     args = parser.parse_args()
 
     record = settings_record(args) if args.action == "setup" else None
+    if args.action == "update-key":
+        point = args.public.read_bytes()
+        if len(point) != 65 or point[0] != 4:
+            sys.exit("Expected a 65-byte uncompressed P-256 public key.")
     with open_port(args.port) as port:
         if args.action == "setup":
             expect_ok(ask(port, "setup " + base64.b64encode(record).decode("ascii")))
+        elif args.action == "update-key":
+            expect_ok(ask(port, "update-key " + base64.b64encode(point).decode("ascii")))
         elif args.action == "status":
             for name, value in status(port).items():
                 print(f"{name:14} {value}")

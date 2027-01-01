@@ -138,7 +138,8 @@ bool BindingsValid(const std::uint8_t* pairs, bool hold, int frames, int actions
 
 bool CommandValid(std::uint8_t kind) {
   const auto choice = static_cast<Choice>(kind);
-  return choice == Choice::kNothing || choice == Choice::kKeyferry || choice == Choice::kRestart;
+  return choice == Choice::kNothing || choice == Choice::kKeyferry || choice == Choice::kRestart ||
+         choice == Choice::kUpdate;
 }
 
 bool DeckValid(const std::uint8_t* data, std::size_t size) {

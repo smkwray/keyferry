@@ -144,6 +144,7 @@ void Dashboard::Do(Binding binding, std::int64_t press_ms, std::int64_t now) {
       }
       break;
     case Choice::kKeyferry:
+      if (pending_) break;
       if (has_keyferry_) {
         keyferry_step_ = true;
       } else {
@@ -156,7 +157,10 @@ void Dashboard::Do(Binding binding, std::int64_t press_ms, std::int64_t now) {
       Show(Screen::kOff);
       break;
     case Choice::kRestart:
-      restart_step_ = true;
+      if (!pending_) restart_step_ = true;
+      break;
+    case Choice::kUpdate:
+      update_step_ = true;
       break;
   }
 }
@@ -237,6 +241,8 @@ void Dashboard::OnPower(bool external, int battery_mv, std::int64_t now_ms) {
 }
 
 void Dashboard::OnReply(Reply reply, const Deck& deck, std::int64_t now_ms) {
+  // Applying a poll may wait until after a recording has ended.
+  update_busy_ = recording_ || posting_;
   has_reply_ = true;
   reply_ = reply;
   if (reply == Reply::kDeck) incoming_ = deck;
@@ -525,6 +531,21 @@ Step Dashboard::Next(const Time& time) {
   }
   Advance(time);
   const bool leaving = screen_ == Screen::kOff || screen_ == Screen::kLowBattery;
+  if (pending_) next_poll_ = std::min(next_poll_, last_poll_ + 15000);
+  if (update_step_ && !leaving) {
+    update_step_ = false;
+    if (pending_ || update_busy_ || posting_ || recording_) {
+      step.kind = Step::Kind::kRefuseUpdate;
+      return step;
+    }
+    step.kind = Step::Kind::kUpdate;
+    step.request = RequestKind::kFirmware;
+    DrawScreen(Screen::kUpdating, canvas_);
+    need_full_ = dirty_ = true;  // restore the dashboard if the transfer fails
+    draw_retry_at_ = 0;
+    for (Press& press : presses_) press = {};
+    return step;
+  }
   if (keyferry_step_ && !leaving) {
     keyferry_step_ = false;
     step.kind = Step::Kind::kKeyferry;

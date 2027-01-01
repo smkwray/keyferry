@@ -25,7 +25,7 @@ inline constexpr Rect kWholePanel{0, 0, kPanelWidth, kPanelHeight};
 enum class Button : std::uint8_t { kUp, kDown, kOk };
 inline constexpr int kButtonCount = 3;
 
-enum class Choice : std::uint8_t { kNothing, kShowFrame, kAct, kRecord, kFetch, kKeyferry, kPowerOff, kRestart };
+enum class Choice : std::uint8_t { kNothing, kShowFrame, kAct, kRecord, kFetch, kKeyferry, kPowerOff, kRestart, kUpdate };
 struct Binding {
   Choice choice = Choice::kNothing;
   std::uint8_t argument = 0;
@@ -49,7 +49,7 @@ class Deck {
   std::uint32_t stale_seconds() const;  // 0 = never
   std::uint32_t alert() const;
   std::uint32_t command_number() const;
-  Choice command() const { return static_cast<Choice>(data_[92]); }  // nothing, Keyferry or restart
+  Choice command() const { return static_cast<Choice>(data_[92]); }
   const char* zone() const { return reinterpret_cast<const char*>(data_ + 40); }
 
   std::uint32_t key(int frame) const;

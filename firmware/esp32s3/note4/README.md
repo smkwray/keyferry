@@ -37,6 +37,35 @@ python firmware/esp32s3/note4/setup_note4.py --port PORT status
 
 Settings can be replaced (`setup`) or erased (`forget`), but not read back.
 
+## Signed Wi-Fi updates
+
+Install the bootloader, partition table, application and blank OTA selection together by cable
+with the full `flash` command above. This boots the first of two 4 MiB slots and keeps existing
+dashboard and bridge settings. Use a fresh build directory when changing layouts. An app-only
+write can leave the other slot selected. The separate `setup-board` provisioning command
+replaces NVS, including the dashboard settings, update key and saved sequence.
+
+Use Python with `cryptography` to create a key pair once. Keep the unencrypted private PEM in a
+private directory outside the checkout and the host's download directory. The dashboard receives
+only the 65-byte public key, over USB. Neither `setup` nor `forget` changes that key.
+
+```powershell
+$tools = "firmware/esp32s3/note4"
+python "$tools/sign_note4.py" generate "$HOME/note4.pem" "$HOME/note4.pub"
+python "$tools/setup_note4.py" --port PORT update-key "$HOME/note4.pub"
+python "$tools/sign_note4.py" sign "$HOME/note4.pem" build/note4/keyferry_note4_check.bin build/update.nku
+```
+
+Sign the application you intend to run. For the combined dashboard and bridge, use its
+`keyferry_hil_endpoint.bin`. The standalone example above installs only the dashboard.
+Use a fresh output filename and a later signing second for each new release. The host serves
+the signed file and requests an update as described in [DECK.md](DECK.md). Leave it reachable
+during the trial. Check `app` and `update` with `status` or in the next host report.
+
+Anyone with the private key can authorize code that runs with full access to both functions
+and their stored credentials. To replace a lost key, install a new public key over USB. This
+changes which signatures are trusted and keeps the saved sequence. Cable installs need no key.
+
 ## Buttons
 
 The host decides what the buttons do on its screens. On the screens the device draws by itself, tap OK to
@@ -58,4 +87,5 @@ attached to such a build can approve things, so use it for tests only.
 ## Tests
 
 `python scripts/check.py` runs the host tests of the deck parser, the dashboard logic and the settings
-format (`kf_note4/test/`) with the rest of the project's checks.
+format (`kf_note4/test/`) with the rest of the project's checks. Run
+`python firmware/esp32s3/note4/kf_note4/test/test_sign.py` with `cryptography` to check signing.

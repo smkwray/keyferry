@@ -1,6 +1,7 @@
 // What the device keeps between starts, and the line protocol on USB Serial/JTAG that sets it up.
 //
 //   setup <base64 of a settings record>   checks and stores it, then restarts
+//   update-key <base64 P-256 point>       installs the verification key independently
 //   forget                                erases it, then restarts
 //   status                                one line of numbers
 //   restart

@@ -18,13 +18,14 @@ struct Time {
 // Converts to local time in a POSIX time zone.
 using LocalClock = void (*)(std::int64_t unix_seconds, const char* zone, int* hour, int* minute);
 
-enum class RequestKind : std::uint8_t { kPoll, kAct, kVoice };
+enum class RequestKind : std::uint8_t { kPoll, kAct, kVoice, kFirmware };
 enum class Reply : std::uint8_t {
   kDeck,
   kUnchanged,
   kRefused,   // answered, but not with a usable deck
   kNoAnswer,  // may or may not have reached the host
   kNoWifi,
+  kInstalled,
 };
 
 struct Step {
@@ -37,6 +38,8 @@ struct Step {
     kStopRecording,  // stop, then OnRecorded
     kKeyferry,       // restart into Keyferry
     kRestart,
+    kUpdate,         // show canvas and fetch firmware, ignoring buttons until done
+    kRefuseUpdate,   // busy when the command arrived
     kPowerOff,       // the panel already shows the last picture
   };
   Kind kind = Kind::kWait;
@@ -52,6 +55,7 @@ class Dashboard {
  public:
   Dashboard(LocalClock local_clock, bool configured, bool has_keyferry);
 
+  void SetPending(bool pending) { pending_ = pending; }
   void OnButton(Button button, bool down, std::int64_t at_ms);
   void OnPower(bool external, int battery_mv, std::int64_t now_ms);
   // `deck` is used only with Reply::kDeck. Its bytes must stay until the next reply's deck is taken;
@@ -162,6 +166,9 @@ class Dashboard {
   bool blink_step_ = false;
   bool keyferry_step_ = false;
   bool restart_step_ = false;
+  bool update_step_ = false;
+  bool update_busy_ = false;
+  bool pending_ = false;
 
   bool dirty_ = false;      // canvas_ may differ from the panel
   bool need_full_ = true;   // the panel's contents are unknown

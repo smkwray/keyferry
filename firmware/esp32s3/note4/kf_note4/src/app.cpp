@@ -29,6 +29,7 @@
 #include "rom/rtc.h"
 #include "screens.h"
 #include "setup.h"
+#include "update.h"
 #include "voice.h"
 
 namespace keyferry::note4 {
@@ -114,6 +115,9 @@ std::uint8_t* g_voice = nullptr;
 std::size_t g_voice_bytes = 0;
 char g_press[17] = "";
 Power g_power;
+char g_app[9];
+bool g_updating = false;
+std::int64_t g_ignore_before = 0;
 std::atomic<std::int64_t> g_unplugged_until{0};  // only ever set by test builds
 bool g_recording = false;
 bool g_hold_shown = false;  // the LED is on for a button that is down
@@ -163,11 +167,13 @@ void StatusText(char* text, std::size_t size) {
   if (int ahead = 0; ClockChipAhead(&ahead)) std::snprintf(chip, sizeof(chip), "%d", ahead);
   std::snprintf(
       text, size,
-      "fw=%s power=%s battery_mv=%d battery_pct=%d wifi=%s rssi=%d contact_s=%lld time=%lld chip_ahead_s=%s up_s=%lld "
+      "fw=%s app=%s update=%s power=%s battery_mv=%d battery_pct=%d wifi=%s rssi=%d contact_s=%lld "
+      "time=%lld chip_ahead_s=%s up_s=%lld "
       "asleep_ms=%lld radio_ms=%lld polls=%d failures=%d joins=%d connects=%d full=%lu partial=%lu wakes=%d "
       "full_ms=%d partial_ms=%d fast_ms=%d clock_ms=%d tick_awake_ms=%d join_ms=%d connect_ms=%d answer_ms=%d panel_c=%d "
       "heap=%u heap_low=%u heap_block=%u psram=%u reset=%lu",
-      esp_app_get_description()->version, g_power.external ? "usb" : "battery", g_power.battery_mv, g_power.percent,
+      esp_app_get_description()->version, g_app, UpdateStatus(), g_power.external ? "usb" : "battery",
+      g_power.battery_mv, g_power.percent,
       network.connected ? "on" : "off", network.rssi, contact < 0 ? -1LL : (NowMs() - contact) / 1000LL,
       UnixMs() / 1000LL, chip, NowMs() / 1000LL, static_cast<long long>(AsleepMs()),
       static_cast<long long>(network.radio_ms), g_polls, network.failures, network.joins, network.connects,
@@ -188,7 +194,7 @@ void SendRequest(const Step& step) {
   if (step.request == RequestKind::kPoll) {
     ++g_polls;
     if (deck.loaded()) deck.IdHex(request.deck_id);
-  } else {
+  } else if (step.request != RequestKind::kFirmware) {
     if (!step.repeat) {
       std::snprintf(g_press, sizeof(g_press), "%08lx%08lx", static_cast<unsigned long>(esp_random()),
                     static_cast<unsigned long>(esp_random()));
@@ -203,8 +209,9 @@ void SendRequest(const Step& step) {
     std::snprintf(battery, sizeof(battery), "mv=%d;pct=%d;", g_power.battery_mv, g_power.percent);
   }
   std::snprintf(request.report, sizeof(request.report),
-                "fw=%s;%spower=%s;up=%lld;asleep=%lld;radio=%lld;wakes=%d;polls=%d;full=%lu;partial=%lu",
-                esp_app_get_description()->version, battery, g_power.external ? "usb" : "battery", NowMs() / 1000LL,
+                "fw=%s;app=%s;update=%s;%spower=%s;up=%lld;asleep=%lld;radio=%lld;wakes=%d;polls=%d;full=%lu;partial=%lu",
+                esp_app_get_description()->version, g_app, UpdateStatus(), battery,
+                g_power.external ? "usb" : "battery", NowMs() / 1000LL,
                 AsleepMs() / 1000LL, ReadNetworkStatus().radio_ms / 1000LL, g_wakes, g_polls,
                 static_cast<unsigned long>(g_dashboard->full_refreshes()),
                 static_cast<unsigned long>(g_dashboard->partial_refreshes()));
@@ -213,7 +220,7 @@ void SendRequest(const Step& step) {
 
 // The chip has nothing to do for most of a refresh, so on battery it sleeps meanwhile.
 void WaitForPanel(std::int64_t until_ms) {
-  if (g_power.external || g_recording || NetworkBusy()) {
+  if (g_power.external || g_recording || g_updating || NetworkBusy()) {
     vTaskDelay(1);
   } else {
     LightSleep(until_ms);
@@ -244,6 +251,7 @@ void SamplePower(std::int64_t* next_ms) {
   g_power = ReadPower();
   if (const std::int64_t until = g_unplugged_until.load(); until > NowMs()) {
     g_power.external = false;
+    g_power.powered_now = false;
   } else if (until > 0) {
     g_unplugged_until.store(0);
     PullUpUsb(true);
@@ -264,6 +272,7 @@ void ShowHold() {
 
 void Take(const Event& event) {
   if (event.kind == Event::Kind::kButton) {
+    if (event.at_ms < g_ignore_before) return;
     g_dashboard->OnButton(event.button, event.down, event.at_ms);
     ShowHold();
     if (event.down) {
@@ -287,6 +296,26 @@ void Take(const Event& event) {
   RestartBoard();
 }
 
+// The network task owns TLS. While it streams, drain button events without acting on them.
+void Update(const Step& step, std::int64_t* next_power) {
+  SamplePower(next_power);
+  if (!StartUpdate(EnoughPower(g_power.powered_now, g_power.percent))) return;
+  g_updating = true;
+  PanelFull(g_dashboard->canvas());
+  SendRequest(step);
+  Event event{};
+  do {
+    xQueueReceive(g_events, &event, portMAX_DELAY);
+  } while (event.kind == Event::Kind::kButton);
+  if (event.answer.reply == Reply::kInstalled) {
+    PanelRest();
+    RestartBoard();
+  }
+  EndUpdate(event.answer.reply == Reply::kRefused);
+  g_ignore_before = NowMs();
+  g_updating = false;
+}
+
 bool Prepare(bool configured) {
   const auto allocate = [](std::size_t size) {
     return static_cast<std::uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -300,6 +329,9 @@ bool Prepare(bool configured) {
     return false;
   }
   g_dashboard = new (room) Dashboard(LocalTime, configured, kHasKeyferry);
+  g_dashboard->SetPending(PendingUpdate());
+  const auto* sha = esp_app_get_description()->app_elf_sha256;
+  std::snprintf(g_app, sizeof(g_app), "%02x%02x%02x%02x", sha[0], sha[1], sha[2], sha[3]);
   SerialHooks serial;
   serial.status = StatusText;
   serial.press = [](Button button, bool down) { OnButtonEdge(button, down, NowMs()); };
@@ -321,6 +353,7 @@ bool Prepare(bool configured) {
   const bool configured = LoadSettings(&g_settings);
   if (!Prepare(configured)) {
     ESP_LOGE(kTag, "the dashboard could not start");
+    if (PendingUpdate()) esp_restart();
     for (;;) vTaskDelay(portMAX_DELAY);  // USB keeps working, so it can be flashed again
   }
   ReadClockChip();
@@ -333,6 +366,12 @@ bool Prepare(bool configured) {
     // In this order, a button that was let go before `now` can't count as held: its release is among the
     // events, or still on its way, which `reported` tells.
     const std::int64_t now = NowMs();
+    if (PendingUpdate()) {
+      const Trial trial = CheckTrial(now, g_dashboard->deck().loaded());
+      // Resetting an unconfirmed image makes the bootloader select the old slot.
+      if (trial == Trial::kRollBack || (trial == Trial::kConfirm && !ConfirmUpdate())) RestartBoard();
+      g_dashboard->SetPending(PendingUpdate());
+    }
     const bool reported = ButtonsReported();
     static Event event;
     while (xQueueReceive(g_events, &event, 0) == pdTRUE) Take(event);
@@ -346,6 +385,9 @@ bool Prepare(bool configured) {
     switch (step.kind) {
       case Step::Kind::kWait: {
         std::int64_t until = std::min(step.until_ms, next_power);
+        if (PendingUpdate()) {
+          until = std::min(until, g_dashboard->deck().loaded() ? kConfirmMs : kRollBackMs);
+        }
         if (g_warm_until > NowMs()) {
           until = std::min(until, g_warm_until);
         } else {
@@ -386,6 +428,12 @@ bool Prepare(bool configured) {
         SetLed(false);
         g_dashboard->OnRecorded(g_voice_bytes > 0, NowMs());
         break;
+      case Step::Kind::kRefuseUpdate:
+        StartUpdate(false);
+        break;
+      case Step::Kind::kUpdate:
+        Update(step, &next_power);
+        break;
       case Step::Kind::kKeyferry:
         ChooseKeyferry();
         [[fallthrough]];
@@ -393,6 +441,7 @@ bool Prepare(bool configured) {
         PanelRest();
         RestartBoard();
       case Step::Kind::kPowerOff:
+        if (PendingUpdate()) RestartBoard();
         PowerOff();
     }
   }
@@ -464,6 +513,8 @@ std::atomic<std::int64_t> g_ok_since{-1};
 void RunDashboardUnlessKeyferry() {
   CompleteReset();
   const esp_err_t nvs = nvs_flash_init();  // never erases: Keyferry keeps its identity there
+  CheckUpdateBoot();
+  if (PendingUpdate()) g_boot_choice = {};
   if (KeyferryChosen()) return;
   if (nvs != ESP_OK) ESP_LOGE(kTag, "stored settings are unavailable");
   RunDashboard();

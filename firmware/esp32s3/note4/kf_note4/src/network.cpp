@@ -22,6 +22,7 @@
 #include "lwip/netdb.h"
 #include "mbedtls/ssl_ciphersuites.h"
 #include "setup.h"
+#include "update.h"
 
 namespace keyferry::note4 {
 namespace {
@@ -283,6 +284,9 @@ bool SendRequest(const NetworkRequest& request) {
         std::snprintf(extra, sizeof(extra), "If-None-Match: \"%s\"\r\n", request.deck_id);
       }
       break;
+    case RequestKind::kFirmware:
+      line = "GET /v1/firmware";
+      break;
     case RequestKind::kAct:
       line = "POST /v1/act";
       body = request.token;
@@ -331,12 +335,19 @@ Reply ReadAnswer(const NetworkRequest& request, NetworkAnswer* answer) {
     return Reply::kUnchanged;
   }
   std::size_t at = have - head_bytes;
-  if (!understood || parsed.status != 200 || parsed.body_bytes > kMaxDeckBytes || at > parsed.body_bytes) {
+  const bool firmware = request.kind == RequestKind::kFirmware;
+  if (!understood || parsed.status != 200 || (!firmware && parsed.body_bytes > kMaxDeckBytes) ||
+      at > parsed.body_bytes) {
     ESP_LOGW(kTag, "answered with status %d", parsed.status);
     Disconnect();  // the rest of the answer is not worth reading
     return Reply::kRefused;
   }
   std::memcpy(request.answer, head + head_bytes, at);
+  if (firmware) {
+    const Reply result = InstallUpdate(request.answer, at, parsed.body_bytes, Read, NowMs() + 120000);
+    Disconnect();
+    return result;
+  }
   deadline += kBodyMs;
   while (at < parsed.body_bytes) {
     const std::size_t got = Read(request.answer + at, parsed.body_bytes - at, deadline);
@@ -404,8 +415,11 @@ void NetworkTask(void*) {
     answer.reply = Perform(request, &answer);
     esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     if (answer.reply == Reply::kNoAnswer || answer.reply == Reply::kNoWifi) g_failures.fetch_add(1);
-    keep_until = NowMs() + (request.kind == RequestKind::kPoll ? 0 : kLingerMs);
-    if (!g_external.load() && request.kind == RequestKind::kPoll) RadioOff();
+    // Keep the connection for a firmware request even on battery.
+    const bool poll = request.kind == RequestKind::kPoll &&
+                      !(answer.reply == Reply::kDeck && answer.deck.command() == Choice::kUpdate);
+    keep_until = NowMs() + (poll ? 0 : kLingerMs);
+    if (!g_external.load() && poll) RadioOff();
     g_handler(answer);
     g_pending.fetch_sub(1);
   }

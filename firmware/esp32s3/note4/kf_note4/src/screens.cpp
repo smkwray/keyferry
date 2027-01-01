@@ -100,6 +100,9 @@ void DrawScreen(Screen screen, std::uint8_t* canvas) {
     case Screen::kOff:
       DrawMessage("Off", "Press the lower side button to turn it on.", nullptr, canvas);
       break;
+    case Screen::kUpdating:
+      DrawMessage("Updating...", "", nullptr, canvas);
+      break;
     case Screen::kNoKeyferry:
       DrawMessage("No Keyferry here", "This version only has the dashboard.", nullptr, canvas);
       break;

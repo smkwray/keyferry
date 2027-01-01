@@ -2,8 +2,9 @@
 
 The ZecTrix NOTE4 dashboard is a thin client. A host draws every screen the device can reach as a
 1-bit picture and sends them together as one **deck**. The device moves between screens without the
-network, keeps the clock by itself, and contacts the host only to fetch a newer deck or to send a
-decision. The host owns wording, layout and screen rotation, so those change without new firmware.
+network, keeps the clock by itself, and contacts the host to fetch a newer deck, send a decision or
+download signed firmware. The host owns wording, layout and screen rotation, so those change without
+new firmware.
 
 All integers are little-endian. Pixels are 1 bit, most significant bit first, 1 = white, 400 x 300,
 always in **panel orientation**: for other rotations the host draws rotated pictures and assigns the
@@ -25,6 +26,7 @@ buttons to match.
 | Request | Body | Success |
 | --- | --- | --- |
 | `GET /v1/deck` with `If-None-Match: "<deck id>"` | none | `200` deck, or `304` |
+| `GET /v1/firmware` | none | `200` signed update |
 | `POST /v1/act` with `Content-Type: application/octet-stream` | 16-byte action token | `200` deck |
 | `POST /v1/voice` with `Content-Type: audio/L16;rate=16000` and `X-Act: <token hex>` | 16-bit mono samples, at most 60 s; little-endian, unlike the registered `audio/L16` | `200` deck |
 
@@ -40,11 +42,12 @@ repeats a token after the user has done something else.
 
 Every request also carries a device report, which the host logs to measure battery life:
 
-`X-Device: fw=1.0.0;mv=3912;pct=71;power=usb;rssi=-58;up=86400;asleep=85900;radio=190;wakes=1440;polls=288;full=24;partial=1500`
+`X-Device: fw=1.0.0;app=0123abcd;update=ok;mv=3912;pct=71;power=usb;rssi=-58;up=86400;asleep=85900;radio=190;wakes=1440;polls=288;full=24;partial=1500`
 
 `power` is `usb` or `battery`; `up` is seconds since start, and `asleep` and `radio` are how many of them the
 device slept and had its radio on; the last four are counters since start.
-Unknown values are omitted.
+The first eight lowercase hex digits of the running application's ELF SHA-256 identify the build in
+`app`. The `update` field reports the last known outcome. Other unknown values are omitted.
 
 ## Deck layout
 
@@ -67,7 +70,7 @@ Unknown values are omitted.
 | 36 | 4 | offset of the clock block, or 0 |
 | 40 | 48 | POSIX time zone, NUL padded |
 | 88 | 4 | command number: when it differs from the previous deck's, do the command once |
-| 92 | 1 | command: 0 nothing, 5 restart into Keyferry, 7 restart |
+| 92 | 1 | command: 0 nothing, 5 restart into Keyferry, 7 restart, 8 fetch firmware |
 | 93 | 3 | reserved, 0 |
 | 96 | 36 x frames | frame table |
 | | 16 x actions | action tokens |
@@ -132,6 +135,44 @@ frames that show the clock; the others go over any frame.
 Widths, heights and positions are in panel orientation and every glyph lies inside the rectangle.
 The device clears the rectangle to white and draws the glyphs, where 0 bits are black. Without a
 valid time it leaves the rectangle white.
+
+## Signed firmware updates
+
+Change the command number and set kind 8 in a poll response. Keep the HTTPS connection open for
+`GET /v1/firmware`, which uses the same pinned TLS, bearer token and device report. The first deck
+after a boot establishes the command number without acting on it. Use a new number for each attempt.
+The device allows two minutes for the body. Its exact `Content-Length` is 144 plus the image length.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | `NKU1` |
+| 4 | 4 | image length in bytes, 1 through 4194304 |
+| 8 | 8 | unsigned sequence, Unix seconds when signed |
+| 16 | 32 | ASCII `zectrix_note4` padded with zero bytes |
+| 48 | 32 | SHA-256 of the application image |
+| 80 | 64 | ECDSA P-256 signature of SHA-256 of bytes 0 through 79, raw r then s, 32 bytes each, big-endian |
+| 144 | variable | ESP-IDF application image |
+
+The dashboard needs external power or at least 50% battery and an update key installed over USB.
+It refuses commands during recording or a POST. The sequence must exceed the stored sequence.
+Before writing the inactive slot it checks the header and signature. It selects the new image only
+after the byte count, digest and ESP-IDF image checks pass. Button presses during transfer are ignored.
+
+| `update` | Meaning |
+| --- | --- |
+| `none` | No update known |
+| `refused` | Preconditions, HTTP response, signed header or sequence rejected |
+| `failed` | Transfer, image validation or storage failed |
+| `pending` | Trial boot of the new image |
+| `rolled-back` | The previous slot booted after an unsuccessful trial |
+| `ok` | Trial confirmed |
+
+During a trial the dashboard limits poll intervals to 15 seconds, including on battery. It ignores
+restart and Keyferry requests. Confirmation needs both a valid deck this boot and 30 seconds of
+uptime. It stores the sequence before marking the slot valid. A reset before confirmation, including
+the automatic reset at five minutes, makes the bootloader return to the previous slot. If power fails
+between saving the sequence and confirming the slot, sign again with a later timestamp. Refusal and
+transfer failure reports last until another attempt or a restart.
 
 ## Device behavior
 
