@@ -104,7 +104,6 @@ struct Event {
 
 constexpr std::int64_t kPowerEveryMs = 2000;
 constexpr std::int64_t kPowerEveryOnBatteryMs = 300000;  // and after every sleep
-constexpr std::int64_t kClockChipEveryMs = 600000;
 
 QueueHandle_t g_events = nullptr;
 Dashboard* g_dashboard = nullptr;
@@ -155,14 +154,16 @@ void LocalTime(std::int64_t unix_seconds, const char* zone, int* hour, int* minu
 void StatusText(char* text, std::size_t size) {
   const NetworkStatus network = ReadNetworkStatus();
   const std::int64_t contact = g_dashboard->last_contact_ms();
+  char chip[12] = "unknown";
+  if (int ahead = 0; ClockChipAhead(&ahead)) std::snprintf(chip, sizeof(chip), "%d", ahead);
   std::snprintf(
       text, size,
-      "fw=%s power=%s battery_mv=%d battery_pct=%d wifi=%s rssi=%d contact_s=%lld time=%lld up_s=%lld polls=%d failures=%d "
-      "joins=%d connects=%d full=%lu partial=%lu wakes=%d full_ms=%d partial_ms=%d clock_ms=%d tick_awake_ms=%d "
+      "fw=%s power=%s battery_mv=%d battery_pct=%d wifi=%s rssi=%d contact_s=%lld time=%lld chip_ahead_s=%s up_s=%lld "
+      "polls=%d failures=%d joins=%d connects=%d full=%lu partial=%lu wakes=%d full_ms=%d partial_ms=%d clock_ms=%d tick_awake_ms=%d "
       "join_ms=%d connect_ms=%d answer_ms=%d panel_c=%d heap=%u heap_low=%u heap_block=%u psram=%u reset=%lu",
       esp_app_get_description()->version, g_power.external ? "usb" : "battery", g_power.battery_mv, g_power.percent,
       network.connected ? "on" : "off", network.rssi, contact < 0 ? -1LL : (NowMs() - contact) / 1000LL,
-      UnixMs() / 1000LL, NowMs() / 1000LL, g_polls, network.failures, network.joins, network.connects,
+      UnixMs() / 1000LL, chip, NowMs() / 1000LL, g_polls, network.failures, network.joins, network.connects,
       static_cast<unsigned long>(g_dashboard->full_refreshes()),
       static_cast<unsigned long>(g_dashboard->partial_refreshes()), g_wakes, g_times.full_ms, g_times.partial_ms,
       g_times.clock_ms, g_times.awake_ms, network.join_ms, network.connect_ms, network.answer_ms, PanelCelsius(),
@@ -270,7 +271,6 @@ bool Prepare(bool configured) {
   }
   ReadClockChip();
   std::int64_t next_power = 0;
-  std::int64_t next_clock_chip = NowMs() + kClockChipEveryMs;
   std::int64_t woke = 0;
   SamplePower(&next_power);
   if (configured && !NetworkStart(g_settings, OnAnswer)) ESP_LOGE(kTag, "the network could not start");
@@ -284,11 +284,6 @@ bool Prepare(bool configured) {
       case Step::Kind::kWait: {
         std::int64_t until = std::min(step.until_ms, next_power);
         if (!g_power.external && !NetworkBusy() && uxQueueMessagesWaiting(g_events) == 0) {
-          if (NowMs() >= next_clock_chip) {
-            next_clock_chip = NowMs() + kClockChipEveryMs;
-            ReadClockChip();
-            break;
-          }
           if (woke > 0 && g_drew_clock) g_times.awake_ms = static_cast<int>(NowMs() - woke);
           g_drew_clock = false;
           LightSleep(until);

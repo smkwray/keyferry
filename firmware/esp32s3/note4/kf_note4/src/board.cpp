@@ -38,6 +38,7 @@ constexpr std::int64_t kDebounceMs = 20;
 // the bus never finds the device asleep.
 constexpr std::int64_t kExternalHoldMs = 8000;
 constexpr std::time_t kEarliestTime = 1767225600;  // 2026: anything earlier is an unset clock
+constexpr std::int64_t kSetChipEveryMs = 3600000;
 
 ButtonHandler g_handler = nullptr;
 TaskHandle_t g_button_task = nullptr;
@@ -49,6 +50,7 @@ i2c_master_dev_handle_t g_clock = nullptr;
 esp_timer_handle_t g_led_timer = nullptr;
 std::atomic<int> g_led_steps{0};
 std::int64_t g_external_seen = 0;
+std::int64_t g_chip_set = -1;  // when the clock chip last took the time
 
 // Before anything else runs: the button that switched the device on is soon released.
 __attribute__((constructor)) void HoldPowerLatch() {
@@ -204,19 +206,30 @@ std::int64_t UnixMs() {
 void SetUnixTime(std::int64_t seconds) {
   if (seconds < kEarliestTime) return;
   const std::int64_t error = UnixMs() - seconds * 1000;
-  if (error > -1000 && error < 2000) return;  // answers carry whole seconds and take a moment
-  const timeval now{static_cast<std::time_t>(seconds), 0};
-  settimeofday(&now, nullptr);
-  if (!ClockChip().Write(static_cast<std::time_t>(seconds))) ESP_LOGW(kTag, "clock chip did not take the time");
+  if (error <= -1000 || error >= 2000) {  // answers carry whole seconds and take a moment
+    const timeval now{static_cast<std::time_t>(seconds), 0};
+    settimeofday(&now, nullptr);
+  }
+  if (g_chip_set >= 0 && NowMs() - g_chip_set < kSetChipEveryMs) return;
+  if (ClockChip().Write(static_cast<std::time_t>(seconds))) {
+    g_chip_set = NowMs();
+  } else {
+    ESP_LOGW(kTag, "clock chip did not take the time");
+  }
 }
 
 void ReadClockChip() {
   std::time_t seconds = 0;
-  if (!ClockChip().Read(&seconds)) return;
-  const std::int64_t error = UnixMs() - seconds * 1000LL;
-  if (error > -1000 && error < 2000) return;  // the chip counts whole seconds
+  if (UnixMs() != 0 || !ClockChip().Read(&seconds)) return;
   const timeval now{seconds, 0};
   settimeofday(&now, nullptr);
+}
+
+bool ClockChipAhead(int* seconds) {
+  std::time_t chip = 0;
+  if (UnixMs() == 0 || !ClockChip().Read(&chip)) return false;
+  *seconds = static_cast<int>(chip - UnixMs() / 1000);
+  return true;
 }
 
 bool BoardInit(ButtonHandler handler) {

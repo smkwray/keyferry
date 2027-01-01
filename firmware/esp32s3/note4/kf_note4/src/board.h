@@ -11,8 +11,10 @@ namespace keyferry::note4 {
 
 std::int64_t NowMs();   // since start, including sleep
 std::int64_t UnixMs();  // 0 when the time is unknown
-void SetUnixTime(std::int64_t seconds);  // also sets the clock chip
-void ReadClockChip();  // the chip keeps better time than light sleep does
+void SetUnixTime(std::int64_t seconds);  // also sets the clock chip, once an hour
+// Only for a start without the time: the chip can fall minutes behind within hours. Light sleep does not.
+void ReadClockChip();
+bool ClockChipAhead(int* seconds);  // of the time the device goes by; false when either is unknown
 
 // Called from the button task with debounced edges. A button already down at start reports nothing
 // until it is pressed again.
