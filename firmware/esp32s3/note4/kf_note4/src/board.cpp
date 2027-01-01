@@ -206,15 +206,16 @@ std::int64_t UnixMs() {
   return now.tv_sec < kEarliestTime ? 0 : now.tv_sec * 1000LL + now.tv_usec / 1000;
 }
 
-void SetUnixTime(std::int64_t seconds) {
+void SetUnixTime(std::int64_t seconds, std::int64_t told_ms) {
   if (seconds < kEarliestTime) return;
-  const std::int64_t error = UnixMs() - seconds * 1000;
-  if (error <= -1000 || error >= 2000) {  // answers carry whole seconds and take a moment
-    const timeval now{static_cast<std::time_t>(seconds), 0};
+  const std::int64_t least = seconds * 1000 + NowMs() - told_ms;  // the host left out the fraction
+  const std::int64_t error = UnixMs() - least;
+  if (error < 0 || error >= 1500) {
+    const timeval now{static_cast<std::time_t>(least / 1000), static_cast<suseconds_t>(least % 1000 * 1000)};
     settimeofday(&now, nullptr);
   }
   if (g_chip_set >= 0 && NowMs() - g_chip_set < kSetChipEveryMs) return;
-  if (ClockChip().Write(static_cast<std::time_t>(seconds))) {
+  if (ClockChip().Write(static_cast<std::time_t>(least / 1000))) {
     g_chip_set = NowMs();
   } else {
     ESP_LOGW(kTag, "clock chip did not take the time");

@@ -11,7 +11,8 @@ namespace keyferry::note4 {
 
 std::int64_t NowMs();   // since start, including sleep
 std::int64_t UnixMs();  // 0 when the time is unknown
-void SetUnixTime(std::int64_t seconds);  // also sets the clock chip, once an hour
+// What the host said at `told_ms`, in whole seconds. Also sets the clock chip, once an hour.
+void SetUnixTime(std::int64_t seconds, std::int64_t told_ms);
 // Only for a start without the time: the chip can fall minutes behind within hours. Light sleep does not.
 void ReadClockChip();
 bool ClockChipAhead(int* seconds);  // of the time the device goes by; false when either is unknown

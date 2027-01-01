@@ -281,7 +281,7 @@ void Take(const Event& event) {
     }
     return;
   }
-  if (event.answer.unix_seconds > 0) SetUnixTime(event.answer.unix_seconds);
+  if (event.answer.unix_seconds > 0) SetUnixTime(event.answer.unix_seconds, event.answer.told_ms);
   g_dashboard->OnReply(event.answer.reply, event.answer.deck, NowMs());
 }
 

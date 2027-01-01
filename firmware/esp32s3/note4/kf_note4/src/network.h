@@ -26,6 +26,7 @@ struct NetworkAnswer {
   Reply reply = Reply::kNoAnswer;
   Deck deck;
   std::int64_t unix_seconds = 0;  // 0 = not told
+  std::int64_t told_ms = 0;       // when that was
 };
 
 // Called from the network task. `settings` must stay in place.

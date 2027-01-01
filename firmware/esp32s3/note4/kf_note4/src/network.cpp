@@ -329,7 +329,10 @@ Reply ReadAnswer(const NetworkRequest& request, NetworkAnswer* answer) {
   const std::size_t head_bytes = static_cast<std::size_t>(end - head) + 4;
   AnswerHead parsed;
   const bool understood = ParseAnswerHead(head, head_bytes, &parsed);
-  if (understood && (parsed.status == 200 || parsed.status == 304)) answer->unix_seconds = parsed.unix_seconds;
+  if (understood && (parsed.status == 200 || parsed.status == 304)) {
+    answer->unix_seconds = parsed.unix_seconds;
+    answer->told_ms = NowMs();
+  }
   if (understood && parsed.status == 304 && request.kind == RequestKind::kPoll && request.deck_id[0] != '\0') {
     if (parsed.close) Disconnect();
     return Reply::kUnchanged;

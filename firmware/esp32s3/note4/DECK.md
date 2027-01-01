@@ -19,7 +19,8 @@ buttons to match.
   its last session, which spares it most of the handshake.
 - Every request carries `Authorization: Bearer <token>`. The host stores only a hash of the token
   and can revoke it. The device opens connections and never listens.
-- Every `200` and `304` carries `X-Time: <unix seconds>`. The device sets its clock from it.
+- Every `200` and `304` carries `X-Time: <unix seconds>`, the time at which the answer leaves. The device sets its
+  clock from it.
 - The host writes TLS records of at most 4096 bytes, and answers with HTTP/1.1 and a
   `Content-Length` (no chunked bodies). The device waits 10 seconds for an answer, 30 for voice.
 
