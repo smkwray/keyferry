@@ -204,7 +204,8 @@ impl Firmware {
                 .find(|row| row.label == label && row.kind == kind)
                 .ok_or(DAMAGED)
         };
-        let app = find("factory", 0)?;
+        let note4 = entry.id == "zectrix_note4";
+        let app = find(if note4 { "ota_0" } else { "factory" }, 0)?;
         let config = [find("kf_cfg_a", 1)?, find("kf_cfg_b", 1)?];
         let nvs = find("nvs", 1)?;
         let first_free = TABLE_OFFSET + SECTOR;
@@ -224,7 +225,20 @@ impl Firmware {
                 .get(80..112)
                 .is_some_and(|field| field.starts_with(name) && field[name.len()] == 0)
         };
-        if rows.len() != 4
+        if note4 {
+            let other = find("ota_1", 0)?;
+            let selection = find("otadata", 1)?;
+            if (app.subtype, app.offset, app.size) != (0x10, 0x1_0000, 0x40_0000)
+                || (other.subtype, other.offset, other.size) != (0x11, 0x43_0000, app.size)
+                || (selection.subtype, selection.offset, selection.size) != (0, 0x42_8000, 0x2000)
+                || (config[0].offset, config[1].offset) != (0x41_0000, 0x41_4000)
+                || (nvs.subtype, nvs.offset, nvs.size) != (2, 0x41_8000, 0x1_0000)
+                || (entry.flash_mb, entry.psram_mb) != (16, 8)
+            {
+                return Err(DAMAGED);
+            }
+        }
+        if rows.len() != if note4 { 6 } else { 4 }
             || previous_end > entry.flash_mb.checked_mul(1024 * 1024).ok_or(DAMAGED)?
             || config.iter().any(|slot| slot.size != CONFIG_BYTES)
             || table.len() != TABLE_BYTES
@@ -272,7 +286,7 @@ impl Firmware {
         }
         let mut config = zeroize::Zeroizing::new(slot.to_vec());
         config.resize(CONFIG_BYTES as usize, 0xFF);
-        let images: [(u32, &[u8]); 6] = [
+        let mut images: Vec<(u32, &[u8])> = vec![
             (self.application_offset, &self.application),
             (self.config[0], &config),
             (self.config[1], &config),
@@ -280,6 +294,10 @@ impl Firmware {
             (TABLE_OFFSET, &self.table),
             (0, &self.bootloader),
         ];
+        if self.id == "zectrix_note4" {
+            // A blank selection boots ota_0, even after a previous install ran from ota_1.
+            images.insert(1, (0x42_8000, &[0xFF; 0x2000]));
+        }
         let total = images.iter().map(|(_, image)| image.len()).sum::<usize>();
         board.erase(0, SECTOR)?;
         board.write(&images, &mut |written| {

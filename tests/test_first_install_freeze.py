@@ -2,6 +2,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-IDF = ROOT.parent.parent/".tools/esp-idf-v6.0.3"
+IDF = Path(os.environ.get("IDF_PATH") or ROOT.parent.parent/".tools/esp-idf-v6.0.3")
 BUILD = ROOT/"build/atoms3-resource"
 SPEC = importlib.util.spec_from_file_location("freeze_first_install",ROOT/"scripts/freeze_first_install.py")
 freeze = importlib.util.module_from_spec(SPEC)
@@ -30,9 +31,9 @@ class SyntheticFreezeTests(unittest.TestCase):
             "nvs,data,nvs,0x118000,0x3000,\n")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for size in (8, 16):
-                with self.subTest(size_mb=size):
-                    build = root / f"build-{size}"
+            for size, note4 in ((8, False), (16, False), (16, True)):
+                with self.subTest(size_mb=size, note4=note4):
+                    build = root / f"build-{size}-{note4}"
                     build.mkdir()
                     (build / "partition_table").mkdir()
                     (build / "generated-board").mkdir()
@@ -41,15 +42,28 @@ class SyntheticFreezeTests(unittest.TestCase):
                     for name in ("bootloader.bin", "keyferry_hil_endpoint.bin", "keyferry_hil_endpoint.elf",
                                  "keyferry_hil_endpoint.map", "sdkconfig", "flash_args", "generated-board/board_profile.h"):
                         (build / name).write_bytes(b"synthetic")
+                    if note4:
+                        csv = ROOT / "firmware/esp32s3/boards/zectrix_note4/partitions.csv"
+                        table = decoder.PartitionTable.from_csv(csv.read_text())
+                        (build / "generated-board/board_profile.h").write_text('inline constexpr char id[] = "zectrix_note4";')
+                        files["0x428000"] = "ota_data_initial.bin"
+                        (build / files["0x428000"]).write_bytes(b"\xff" * 8192)
                     (build / "partition_table/partition-table.bin").write_bytes(table.to_binary())
                     (build / "project_description.json").write_text(json.dumps({"target": "esp32s3",
                         "project_name": "keyferry_hil_endpoint", "project_version": "0.3.0-pointer.2"}))
                     (build / "flasher_args.json").write_text(json.dumps({"flash_settings": {"flash_size": f"{size}MB"},
                         "partition-table": {"offset": "0x8000"}, "flash_files": files}))
                     with patch.object(freeze.subprocess, "check_output", return_value=b"0" * 40), contextlib.redirect_stdout(io.StringIO()):
-                        plan = freeze.freeze(build, root / f"frozen-{size}", IDF)
+                        plan = freeze.freeze(build, root / f"frozen-{size}-{note4}", IDF)
                     self.assertEqual(plan["flash_size_bytes"], size * 1024 * 1024)
-                    self.assertEqual(plan["erase_before_first_install"][0]["offset"], 0x110000)
+                    if note4:
+                        self.assertEqual(plan["erase_before_first_install"], [])
+                        self.assertEqual([w["offset"] for w in plan["writes"]], [0, 0x8000, 0x10000, 0x428000])
+                        (build / files["0x428000"]).write_bytes(bytes(8192))
+                        with self.assertRaisesRegex(ValueError, "boot selection"):
+                            freeze.freeze(build, root / "bad", IDF)
+                    else:
+                        self.assertEqual(plan["erase_before_first_install"][0]["offset"], 0x110000)
                     self.assertEqual(plan["artifact_role"], "DEVICE_PRIVATE_CANDIDATE")
 
 @unittest.skipUnless((BUILD/"keyferry_hil_endpoint.bin").is_file() and IDF.is_dir(), "completed AtomS3 resource build required")

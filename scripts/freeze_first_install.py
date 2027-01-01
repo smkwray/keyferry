@@ -26,7 +26,16 @@ def freeze(build, output, idf_root):
     table.verify()
     table.verify_size_fits(flash_bytes)
     apps = [p for p in table if p.type == decoder.APP_TYPE]
-    if len(apps) != 1 or apps[0].offset != 0x10000 or apps[0].subtype != 0:
+    writes = {0, 0x8000, 0x10000}
+    profile = (build / "generated-board/board_profile.h").read_text()
+    note4 = 'inline constexpr char id[] = "zectrix_note4"' in profile
+    if note4:
+        expected = ROOT / "firmware/esp32s3/boards/zectrix_note4/partitions.csv"
+        if (table.to_binary() != decoder.PartitionTable.from_csv(expected.read_text()).to_binary()
+                or (build / flash["flash_files"]["0x428000"]).read_bytes() != b"\xff" * 8192):
+            raise ValueError("unexpected NOTE4 layout or boot selection")
+        writes.add(0x428000)
+    elif len(apps) != 1 or apps[0].offset != 0x10000 or apps[0].subtype != 0:
         raise ValueError("expected one factory app at 0x10000")
     records = []
     for address, relative in sorted(flash["flash_files"].items(), key=lambda item: int(item[0], 0)):
@@ -34,14 +43,14 @@ def freeze(build, output, idf_root):
         if int(address, 0) + len(data) > flash_bytes:
             raise ValueError("flash image exceeds device")
         records.append(dict(offset=int(address, 0), file=relative, size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
-    if {item["offset"] for item in records} != {0, 0x8000, 0x10000}:
+    if {item["offset"] for item in records} != writes:
         raise ValueError("unexpected first-install write set")
     app_size = next(item["size_bytes"] for item in records if item["offset"] == apps[0].offset)
     if apps[0].size - app_size < 32768:
         raise ValueError("less than 32 KiB app headroom")
     state = sorted([p for p in table if p.name in {"kf_cfg_a", "kf_cfg_b", "nvs"}], key=lambda p: p.offset)
     erases = []
-    if state:
+    if state and not note4:
         if len(state) != 3 or any(a.offset+a.size != b.offset for a,b in zip(state,state[1:])):
             raise ValueError("configuration partitions must be one exact contiguous range")
         erases = [dict(offset=state[0].offset, size_bytes=sum(p.size for p in state), reason="first-install configuration and NVS initialization")]

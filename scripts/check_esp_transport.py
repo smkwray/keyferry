@@ -700,14 +700,25 @@ def build_checks(build: Path) -> None:
     app = build / "keyferry_hil_endpoint.bin"
     import struct
     table = (build / "partition_table/partition-table.bin").read_bytes()
+    note4 = match.group(1) == "zectrix_note4"
     app_slots = []
     for offset in range(0, len(table) - 31, 32):
         magic, kind, subtype, address, size, _, _ = struct.unpack_from("<HBBII16sI", table, offset)
-        if magic == 0x50AA and kind == 0 and subtype == 0:
-            app_slots.append((address, size))
-    if len(app_slots) != 1:
+        if magic == 0x50AA and kind == 0 and (note4 or subtype == 0):
+            app_slots.append((subtype, address, size))
+    if note4:
+        if app_slots != [(0x10, 0x10000, 4 << 20), (0x11, 0x430000, 4 << 20)]:
+            fail("unexpected NOTE4 application slots")
+        if "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y" not in sdkconfig.splitlines():
+            fail("NOTE4 needs bootloader rollback")
+        flash = json.loads((build / "flasher_args.json").read_text())["flash_files"]
+        if (flash != {"0x0": "bootloader/bootloader.bin", "0x8000": "partition_table/partition-table.bin",
+                      "0x10000": app.name, "0x428000": "ota_data_initial.bin"}
+                or (build / "ota_data_initial.bin").read_bytes() != b"\xff" * 8192):
+            fail("NOTE4 cable install must boot slot zero and preserve settings")
+    elif len(app_slots) != 1:
         fail("build must contain exactly one factory application slot")
-    _, app_partition_size = app_slots[0]
+    _, _, app_partition_size = app_slots[0]
     minimum_headroom = 0x8000
     if not app.is_file():
         fail("application binary is missing")

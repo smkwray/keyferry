@@ -227,7 +227,8 @@ def inspect_build(build, data, absolute_only):
         for token in ("# CONFIG_TINYUSB_MSC_ENABLED is not set", "# CONFIG_TINYUSB_CDC_ENABLED is not set"):
             require(token in config, "NOTE4 USB storage or serial enabled")
         no_msc_usb_descriptors(image, data, absolute_only)
-        require(flash.get("0x10000") == "keyferry_hil_endpoint.bin", "Factory app offset differs")
+        require(flash.get("0x10000") == "keyferry_hil_endpoint.bin", "NOTE4 app offset differs")
+        require(flash.get("0x428000") == "ota_data_initial.bin", "NOTE4 boot selection not reset")
     else:
         require(False, "unsupported extended-pointer board: " + board)
 

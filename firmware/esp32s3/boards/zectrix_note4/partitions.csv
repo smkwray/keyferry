@@ -1,7 +1,7 @@
-# App-only updates preserve bootloader/table, config and NVS, which also holds the dashboard's
-# settings. No OTA or payload storage.
 # Name, Type, SubType, Offset, Size, Flags
-factory, app, factory, 0x10000, 4M,
+ota_0, app, ota_0, 0x10000, 4M,
 kf_cfg_a, data, 0x40, 0x410000, 0x4000,
 kf_cfg_b, data, 0x41, 0x414000, 0x4000,
 nvs, data, nvs, 0x418000, 0x10000,
+otadata, data, ota, 0x428000, 0x2000,
+ota_1, app, ota_1, 0x430000, 4M,

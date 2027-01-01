@@ -26,8 +26,8 @@ def partition_tool():
     return tool
 
 
-def factory_app_bytes(table_path: Path, table_offset: int) -> int:
-    """Size of the single factory app partition in the build's own compiled, verified table."""
+def app_bytes(table_path: Path, table_offset: int, note4: bool = False) -> int:
+    """Size of the application slot in the build's own compiled, verified table."""
     if not table_path.is_file():
         raise SystemExit(f"BLE HID spike partition table absent: {table_path}")
     data = table_path.read_bytes()
@@ -44,6 +44,11 @@ def factory_app_bytes(table_path: Path, table_offset: int) -> int:
     # else (missing, misplaced or extra MD5 records, data after the terminator) is rejected.
     if data != canonical:
         raise SystemExit("BLE HID spike partition table is not in canonical checksummed form")
+    if note4:
+        expected = ROOT / "firmware/esp32s3/boards/zectrix_note4/partitions.csv"
+        if data != tool.PartitionTable.from_csv(expected.read_text()).to_binary():
+            raise SystemExit("unexpected NOTE4 partition layout")
+        return table.find_by_name("ota_0").size
     factories = [entry for entry in table if entry.type == tool.APP_TYPE and entry.subtype == 0]
     if len(factories) != 1:
         raise SystemExit(f"BLE HID spike needs exactly one factory app partition: found {len(factories)}")
@@ -158,8 +163,10 @@ def main() -> int:
                     f"missing {token}"
                 )
 
-    app_partition_bytes = factory_app_bytes(
-        args.build_dir / "partition_table/partition-table.bin", table_offset_from(config))
+    cache = (args.build_dir / "CMakeCache.txt").read_text(encoding="utf-8")
+    note4 = "KEYFERRY_BOARD:STRING=zectrix_note4" in cache.splitlines()
+    app_partition_bytes = app_bytes(
+        args.build_dir / "partition_table/partition-table.bin", table_offset_from(config), note4)
     max_image_bytes = app_partition_bytes - APP_RESERVE_BYTES
     size = binary_path.stat().st_size
     if size > max_image_bytes:

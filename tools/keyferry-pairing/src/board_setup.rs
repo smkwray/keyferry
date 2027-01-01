@@ -695,13 +695,17 @@ mod tests {
     }
 
     fn table() -> Vec<u8> {
-        let mut table = Vec::new();
-        for (label, kind, subtype, offset, size) in [
+        partition_bytes(&[
             ("factory", 0_u8, 0_u8, 0x1_0000_u32, 0x10_0000_u32),
             ("kf_cfg_a", 1, 0x40, CONFIG_A as u32, 0x4000),
             ("kf_cfg_b", 1, 0x41, 0x11_4000, 0x4000),
             ("nvs", 1, 2, NVS as u32, 0x3000),
-        ] {
+        ])
+    }
+
+    fn partition_bytes(rows: &[(&str, u8, u8, u32, u32)]) -> Vec<u8> {
+        let mut table = Vec::new();
+        for &(label, kind, subtype, offset, size) in rows {
             let mut row = [0_u8; 32];
             row[..4].copy_from_slice(&[0xAA, 0x50, kind, subtype]);
             row[4..8].copy_from_slice(&offset.to_le_bytes());
@@ -721,12 +725,48 @@ mod tests {
         image
     }
 
+    #[test]
+    fn note4_install_resets_boot_selection() {
+        let root = Root::new();
+        let path = root.0.join("ota");
+        let layout = partition_bytes(&[
+            ("ota_0", 0, 0x10, 0x1_0000, 0x40_0000),
+            ("kf_cfg_a", 1, 0x40, 0x41_0000, 0x4000),
+            ("kf_cfg_b", 1, 0x41, 0x41_4000, 0x4000),
+            ("nvs", 1, 2, 0x41_8000, 0x1_0000),
+            ("otadata", 1, 0, 0x42_8000, 0x2000),
+            ("ota_1", 0, 0x11, 0x43_0000, 0x40_0000),
+        ]);
+        package(&path, &[("zectrix_note4", 8)], &layout);
+        let fw = Firmware::load(Some(&path), None).unwrap();
+        let mut board = FakeBoard::new("example");
+        board.0.borrow_mut().flash.resize(0x43_0000, 0);
+        fw[0]
+            .install(&mut board, &[], &vec![0; 0x1_0000], &mut |_| {})
+            .unwrap();
+        let chip = board.0.borrow();
+        assert_eq!(chip.flash[0x1_0000], 0xE9);
+        assert_eq!(chip.flash[0x42_8000..0x42_A000], [0xFF; 0x2000]);
+        assert_eq!(chip.flash[0x42_A000], 0);
+        let wrong = root.0.join("wrong");
+        package(&wrong, &[("example_board", 8)], &layout);
+        assert!(Firmware::load(Some(&wrong), None).is_err());
+    }
+
     fn write_package(directory: &Path) {
+        package(
+            directory,
+            &[("example_board", 0), ("other_board", 2)],
+            &table(),
+        );
+    }
+
+    fn package(directory: &Path, entries: &[(&str, u32)], layout: &[u8]) {
         let mut boards = Vec::new();
-        for (id, psram_mb) in [("example_board", 0), ("other_board", 2)] {
+        for &(id, psram_mb) in entries {
             let files = [
                 ("bootloader.bin", image(b"bootloader")),
-                ("partition-table.bin", table()),
+                ("partition-table.bin", layout.to_vec()),
                 ("application.bin", image(b"keyferry_hil_endpoint")),
             ];
             fs::create_dir_all(directory.join(id)).unwrap();

@@ -29,7 +29,17 @@ class PartitionGateTests(unittest.TestCase):
         return self.tool.PartitionTable.from_csv(csv).to_binary()
 
     def test_reads_factory_size_from_a_valid_table(self):
-        self.assertEqual(gate.factory_app_bytes(self.table(self.valid()), 0x8000), 4 * 1024 * 1024)
+        self.assertEqual(gate.app_bytes(self.table(self.valid()), 0x8000), 4 * 1024 * 1024)
+
+    def test_note4_alone_uses_two_matching_slots(self):
+        csv = (ROOT / "firmware/esp32s3/note4/check/partitions.csv").read_text()
+        data = self.valid(csv)
+        self.assertEqual(gate.app_bytes(self.table(data), 0x8000, True), 4 << 20)
+        with self.assertRaises(SystemExit):
+            gate.app_bytes(self.table(data), 0x8000)
+        for wrong in (CSV, csv.replace("0x430000", "0x440000"), csv.replace("4M", "3M")):
+            with self.assertRaises(SystemExit):
+                gate.app_bytes(self.table(self.valid(wrong)), 0x8000, True)
 
     def test_rejects_malformed_tables(self):
         good = self.valid()
@@ -54,11 +64,11 @@ class PartitionGateTests(unittest.TestCase):
         }
         for name, data in cases.items():
             with self.subTest(case=name), self.assertRaises(SystemExit):
-                gate.factory_app_bytes(self.table(data), 0x8000)
+                gate.app_bytes(self.table(data), 0x8000)
 
     def test_missing_table_fails_closed(self):
         with self.assertRaises(SystemExit):
-            gate.factory_app_bytes(Path(self.directory.name) / "absent.bin", 0x8000)
+            gate.app_bytes(Path(self.directory.name) / "absent.bin", 0x8000)
 
 
 if __name__ == "__main__":
