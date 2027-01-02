@@ -71,7 +71,7 @@ The first eight lowercase hex digits of the running application's ELF SHA-256 id
 | 24 | 2 | seconds between polls on battery, at least 5 |
 | 26 | 2 | reserved, 0 |
 | 28 | 4 | seconds without contact before the *stale* patch is shown, 0 = never |
-| 32 | 4 | alert number: when it differs from the previous deck's, blink the LED three times |
+| 32 | 4 | alert number: when it differs from the previous deck's, flash the LED once |
 | 36 | 4 | offset of the clock block, or 0 |
 | 40 | 48 | POSIX time zone, NUL padded |
 | 88 | 4 | command number: when it differs from the previous deck's, do the command once |

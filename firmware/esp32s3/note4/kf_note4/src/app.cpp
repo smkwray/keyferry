@@ -434,7 +434,7 @@ bool Prepare(bool configured) {
         SendRequest(step);
         break;
       case Step::Kind::kBlink:
-        BlinkLed(3);
+        BlinkLed(1);
         break;
       case Step::Kind::kRecord:
         SetLed(true);  // at once; the panel takes a moment
