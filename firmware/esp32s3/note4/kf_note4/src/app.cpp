@@ -440,11 +440,13 @@ bool Prepare(bool configured) {
         SetLed(true);  // at once; the panel takes a moment
         g_recording = VoiceStart(g_voice);
         if (!g_recording) ESP_LOGE(kTag, "recording could not start");
+        NetworkExpect(g_recording);  // joining takes up to a few seconds, which pass while somebody speaks
         break;
       case Step::Kind::kStopRecording:
         g_voice_bytes = VoiceStop();
         g_recording = false;
         SetLed(false);
+        NetworkExpect(false);
         g_dashboard->OnRecorded(g_voice_bytes > 0, NowMs());
         break;
       case Step::Kind::kRing:

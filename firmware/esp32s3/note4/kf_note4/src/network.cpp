@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <limits>
 
 #include "board.h"
 #include "esp_event.h"
@@ -46,6 +47,8 @@ QueueHandle_t g_requests = nullptr;
 EventGroupHandle_t g_events = nullptr;
 std::atomic<bool> g_external{true};
 std::atomic<bool> g_radio{false};
+std::atomic<std::int64_t> g_expected_until{0};  // another request may come until then
+std::atomic<bool> g_preparing{false};           // the connection for that one
 std::atomic<int> g_pending{0};  // requests whose answer is not delivered yet
 bool g_running = false;
 std::atomic<int> g_disconnect_reason{0};
@@ -205,7 +208,8 @@ bool ConnectTo(const char* address) {
   KeepSession(esp_tls_get_client_session(g_tls));
   const int on = 1;
   setsockopt(Socket(), IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-  g_connect_ms.store(static_cast<int>(NowMs() - start));
+  g_used_ms = NowMs();
+  g_connect_ms.store(static_cast<int>(g_used_ms - start));
   g_connects.fetch_add(1);
   return true;
 }
@@ -377,18 +381,28 @@ Reply Exchange(const NetworkRequest& request, NetworkAnswer* answer) {
   return reply;
 }
 
-Reply Perform(const NetworkRequest& request, NetworkAnswer* answer) {
+// Gets a connection to the host. Returns false with what is in the way.
+bool Ready(bool* reused, Reply* problem) {
   if (!Online()) Disconnect();
-  if (!Online() && !Join()) return Reply::kNoWifi;
-  const bool reused = ConnectionUsable();
-  if (!reused && !Connect()) {
-    // With several networks, the host may be on another one.
-    if (g_settings->network_count > 1) {
-      g_network = (g_network + 1) % g_settings->network_count;
-      LeaveWifi();
-    }
-    return Reply::kNoAnswer;
+  if (!Online() && !Join()) {
+    *problem = Reply::kNoWifi;
+    return false;
   }
+  *reused = ConnectionUsable();
+  if (*reused || Connect()) return true;
+  // With several networks, the host may be on another one.
+  if (g_settings->network_count > 1) {
+    g_network = (g_network + 1) % g_settings->network_count;
+    LeaveWifi();
+  }
+  *problem = Reply::kNoAnswer;
+  return false;
+}
+
+Reply Perform(const NetworkRequest& request, NetworkAnswer* answer) {
+  bool reused = false;
+  Reply problem = Reply::kNoAnswer;
+  if (!Ready(&reused, &problem)) return problem;
   const Reply reply = Exchange(request, answer);
   // The host may have closed the old connection just as it was used. A decision is not repeated here:
   // the dashboard decides that.
@@ -397,6 +411,8 @@ Reply Perform(const NetworkRequest& request, NetworkAnswer* answer) {
   }
   return reply;
 }
+
+bool Expected() { return NowMs() < g_expected_until.load(); }
 
 void RadioOff() {
   Disconnect();
@@ -409,10 +425,17 @@ void RadioOff() {
 void NetworkTask(void*) {
   std::int64_t keep_until = 0;
   for (;;) {
-    if (g_radio.load() && !g_external.load() && NowMs() >= keep_until) RadioOff();
+    if (g_radio.load() && !g_external.load() && !Expected() && NowMs() >= keep_until) RadioOff();
     static NetworkRequest request;
     // While the radio is on, look now and then whether it should be.
     if (xQueueReceive(g_requests, &request, g_radio.load() ? pdMS_TO_TICKS(500) : portMAX_DELAY) != pdTRUE) continue;
+    if (request.answer == nullptr) {  // only to be ready; if this fails, the request tries again
+      bool reused = false;
+      Reply problem = Reply::kNoAnswer;
+      Ready(&reused, &problem);
+      g_preparing.store(false);
+      continue;
+    }
     NetworkAnswer answer;
     esp_wifi_set_ps(WIFI_PS_NONE);  // sooner done, sooner off
     answer.reply = Perform(request, &answer);
@@ -422,7 +445,7 @@ void NetworkTask(void*) {
     const bool poll = request.kind == RequestKind::kPoll &&
                       !(answer.reply == Reply::kDeck && answer.deck.command() == Choice::kUpdate);
     keep_until = NowMs() + (poll ? 0 : kLingerMs);
-    if (!g_external.load() && poll) RadioOff();
+    if (!g_external.load() && !Expected() && poll) RadioOff();
     g_handler(answer);
     g_pending.fetch_sub(1);
   }
@@ -434,7 +457,7 @@ bool NetworkStart(const Settings& settings, AnswerHandler handler) {
   g_settings = &settings;
   g_handler = handler;
   LoadAddress(g_address);
-  g_requests = xQueueCreate(1, sizeof(NetworkRequest));
+  g_requests = xQueueCreate(2, sizeof(NetworkRequest));  // one to get ready, and the one that follows
   g_events = xEventGroupCreate();
   g_running = g_requests != nullptr && g_events != nullptr && StartWifi() &&
               xTaskCreate(NetworkTask, "network", 8192, nullptr, 5, nullptr) == pdPASS;
@@ -452,9 +475,18 @@ void NetworkSend(const NetworkRequest& request) {
   xQueueSend(g_requests, &request, portMAX_DELAY);
 }
 
+void NetworkExpect(bool soon) {
+  // A poll that began with the same press must not switch the radio off just before the request.
+  g_expected_until.store(soon ? std::numeric_limits<std::int64_t>::max() : NowMs() + kLingerMs);
+  // Once is enough, and a second one could fill the queue: then the request would block its sender.
+  if (!soon || !g_running || g_preparing.exchange(true)) return;
+  static const NetworkRequest kOnlyReady;
+  xQueueSend(g_requests, &kOnlyReady, portMAX_DELAY);
+}
+
 void NetworkSetExternal(bool external) { g_external.store(external); }
 
-bool NetworkBusy() { return g_radio.load() || g_pending.load() > 0; }
+bool NetworkBusy() { return g_radio.load() || g_preparing.load() || g_pending.load() > 0; }
 
 NetworkStatus ReadNetworkStatus() {
   const bool connected = g_events != nullptr && Online();

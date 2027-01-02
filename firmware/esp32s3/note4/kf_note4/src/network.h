@@ -33,6 +33,8 @@ struct NetworkAnswer {
 using AnswerHandler = void (*)(const NetworkAnswer& answer);
 bool NetworkStart(const Settings& settings, AnswerHandler handler);
 void NetworkSend(const NetworkRequest& request);
+// A request will follow soon: joins Wi-Fi and connects to the host now. That stays until a while after `soon` is false.
+void NetworkExpect(bool soon);
 // On external power the radio stays on and the connection stays open.
 void NetworkSetExternal(bool external);
 bool NetworkBusy();  // the radio is on or about to be

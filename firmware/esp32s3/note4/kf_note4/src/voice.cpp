@@ -69,6 +69,7 @@ class AudioChip {
 
   bool Start() {
     i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    if (!speaker_) channel.dma_desc_num = 16;  // 240 ms: Wi-Fi starts at the same time, and sound can't wait for it
     channel.auto_clear_after_cb = true;  // silence when nothing is written
     if (i2s_new_channel(&channel, speaker_ ? &channel_ : nullptr, speaker_ ? nullptr : &channel_) != ESP_OK) {
       return false;

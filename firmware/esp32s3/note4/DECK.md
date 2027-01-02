@@ -223,6 +223,7 @@ the host's time.
 - A command in the first deck after power-up is taken as done. In Keyferry, the device comes back to the
   dashboard after half an hour without a controller.
 - On external power the radio stays on. On battery the device sleeps between minutes, redraws only
-  the clock, and turns the radio on for a poll or a decision. Failed polls back off to once an hour
-  (once a minute on external power); a press retries sooner. On battery, a press also starts a poll
-  when the last contact is more than 60 seconds old; what the press does never waits for it.
+  the clock, and turns the radio on for a poll or a decision, or as soon as a recording starts. Failed
+  polls back off to once an hour (once a minute on external power); a press retries sooner. On battery,
+  a press also starts a poll when the last contact is more than 60 seconds old; what the press does never
+  waits for it.
